@@ -2071,6 +2071,11 @@ let droneIndex = {}; // entity key -> drone object from /api/state, rebuilt each
 const trailLayer = L.layerGroup();
 let showAllTrails = localStorage.getItem('xng.trails') === '1';
 
+// Aircraft from the --beast-in feed. Another empty group: the toggle only sets
+// showRemote, read in render().
+const remoteLayer = L.layerGroup();
+let showRemote = localStorage.getItem('xng.remote') !== '0';
+
 // Optional Iridium overlays: satellite positions + the targeted ring/beam
 // ground footprints (cf. iridium-toolkit live-map). Added to the control only
 // when Iridium is running. Kept out of the aircraft/vessel auto-fit so global
@@ -2100,8 +2105,12 @@ function buildLayerControl(s) {
   const modes = new Set((s.sessions || []).map(x => x.mode).filter(Boolean));
   const any = (...ms) => ms.some(m => modes.has(m));
   const overlays = {};
-  if (any('acars', 'vdl2', 'hfdl', 'aero', 'aero-c', 'adsb', 'uat') || (s.aircraft || []).length)
+  if (any('acars', 'vdl2', 'hfdl', 'aero', 'aero-c', 'adsb', 'uat') || (s.aircraft || []).length || s.remote_aircraft)
     overlays['<i class="lyr-ic">✈</i>Flights'] = flightLayer;
+  if (s.remote_aircraft) {
+    overlays['<i class="lyr-ic">📥</i>Remote (Beast)'] = remoteLayer;
+    if (showRemote) remoteLayer.addTo(map);
+  }
   if (any('ais') || (s.vessels || []).length)
     overlays['<i class="lyr-ic">🚢</i>Ships'] = shipLayer;
   if (any('sonde', 'ads-l', 'adsl', 'sarsat', 'dsc', 'navtex', 'fanet') || (s.beacons || []).length)
@@ -2173,6 +2182,12 @@ map.on('overlayadd overlayremove', e => {
   if (e.layer === trailLayer) {
     showAllTrails = map.hasLayer(trailLayer);
     localStorage.setItem('xng.trails', showAllTrails ? '1' : '0');
+    render();
+    return;
+  }
+  if (e.layer === remoteLayer) {
+    showRemote = map.hasLayer(remoteLayer);
+    localStorage.setItem('xng.remote', showRemote ? '1' : '0');
     render();
     return;
   }
@@ -3160,9 +3175,21 @@ async function tick() {
   } catch (e) { /* server restarting; retry */ }
 }
 
+// Own aircraft win where both receivers hear one; the feed fills their gaps.
+function withRemote(local, remote) {
+  const left = new Map(remote.map(r => [r.icao, r]));
+  const out = local.map(a => {
+    const r = left.get(a.icao);
+    left.delete(a.icao);
+    return { ...r, ...a };
+  });
+  return out.concat([...left.values()].map(r => ({ ...r, remote: true })));
+}
+
 function render() {
-  const s = state;
+  let s = state;
   if (!s) return;
+  if (showRemote && s.remote_aircraft) s = { ...s, aircraft: withRemote(s.aircraft, s.remote_aircraft) };
   buildLayerControl(s); // builds once, with only the relevant overlays
   renderReceiver(s);    // pin the station location if receiver-pos is configured
   markers.forEach(e => e.alive = false);
@@ -3198,6 +3225,7 @@ function render() {
         ['EMERGENCY', a.emergency ? escapeHtml(String(a.emergency)) : null],
         ['msgs', safe(a.msgs)],
         ['seen', `${fmtAge(s.now - a.seen)} ago`],
+        ['feed', a.remote ? 'remote (Beast)' : null],
       ]);
     const p = upsert('a' + (a.icao || a.id), a.lat, a.lon, planeIcon(a), label, popup, a.trail, altColor(a.alt), flightLayer);
     if (p) pts.push(p);
