@@ -108,14 +108,19 @@ pub(crate) async fn run(
     let mut chunk = [0u8; 4096];
     let mut warned = false;
     loop {
-        let why = match TcpStream::connect(&addr).await {
-            Ok(mut sock) => {
-                tracing::info!(%addr, "Beast input connected");
-                warned = false;
+        let connect = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr));
+        let why = match connect.await {
+            Ok(Ok(mut sock)) => {
+                let mut live = false;
                 loop {
                     match tokio::time::timeout(idle, sock.read(&mut chunk)).await {
                         Ok(Ok(0)) => break "closed by peer".to_owned(),
                         Ok(Ok(n)) => {
+                            // Only data ends an outage: an accept alone proves nothing.
+                            if !live {
+                                tracing::info!(%addr, "Beast input connected");
+                                (live, warned) = (true, false);
+                            }
                             for msg in feed.push(&chunk[..n], clock.elapsed().as_secs_f64()) {
                                 sink(msg);
                             }
@@ -125,7 +130,8 @@ pub(crate) async fn run(
                     }
                 }
             }
-            Err(e) => e.to_string(),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "connect timed out".to_owned(),
         };
         if !warned {
             tracing::warn!(%addr, "Beast input lost: {why}; retrying");

@@ -2329,7 +2329,10 @@ pub async fn run(
     map: crate::outputs::map::MapConfig,
     beast_in: Option<String>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(Mutex::new(Dash::new(station.clone(), sessions)));
+    let mut dash = Dash::new(station.clone(), sessions);
+    // Set before the listener, so the first poll already offers the toggle.
+    dash.remote = beast_in.is_some().then(Box::default);
+    let state = Arc::new(Mutex::new(dash));
 
     // HTTP listener.
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -2451,7 +2454,6 @@ pub async fn run(
 
     // The remote feed goes straight into the dashboard, never onto the bus.
     let remote = beast_in.map(|addr| {
-        state.lock().unwrap().remote = Some(Box::default());
         let state = state.clone();
         let sink = move |m: Message| update_remote(&mut state.lock().unwrap(), &m);
         let (idle, retry) = (Duration::from_secs(90), Duration::from_secs(5));
