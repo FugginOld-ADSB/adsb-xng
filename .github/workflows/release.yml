@@ -213,16 +213,13 @@ jobs:
 
           Binaries are built with SoapySDR plus the native Airspy backends;
           they need `libsoapysdr` (and `libairspy`/`libairspyhf` for native
-          Airspy) at runtime — the .deb declares these. Multi-arch Docker
-          images (amd64/arm64/armv7) are published to
-          `ghcr.io/airframesio/xng` for the same tag.
+          Airspy) at runtime — the .deb declares these.
 
-          Airband transcription works out of the box in the binaries, the
-          amd64/arm64 .debs and the amd64/arm64 Docker images: `--transcribe` runs
-          sherpa-onnx with the ATC-tuned `skycontrol-atc-110m` model,
-          downloaded once (137 MB) on first use. The armv7 image has no local
-          engine and neither do the armhf binary and .deb (sherpa-onnx has no
-          32-bit ARM build); use `--whisper-url` there.
+          Airband transcription works out of the box in the binaries and the
+          amd64/arm64 .debs: `--transcribe` runs sherpa-onnx with the
+          ATC-tuned `skycontrol-atc-110m` model, downloaded once (137 MB) on
+          first use. The armhf binary and .deb have no local engine
+          (sherpa-onnx has no 32-bit ARM build); use `--whisper-url` there.
 
           Quick start:
 
@@ -245,7 +242,7 @@ jobs:
               | grep -E '\(#[0-9]+\)$' || echo "- (no merged PRs found)"
             echo
             if [ -n "$PREV" ]; then
-              echo "Full diff: [\`$PREV...$GITHUB_REF_NAME\`](https://github.com/airframesio/xng/compare/$PREV...$GITHUB_REF_NAME)"
+              echo "Full diff: [\`$PREV...$GITHUB_REF_NAME\`](https://github.com/$GITHUB_REPOSITORY/compare/$PREV...$GITHUB_REF_NAME)"
               echo
             fi
             cat notes.md
