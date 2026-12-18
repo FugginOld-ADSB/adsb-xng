@@ -97,6 +97,8 @@ pub struct OutputsToml {
     pub statsd_prefix: Option<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
+    /// As `--beast-in`.
+    pub beast_in: Option<String>,
     pub nmea_tcp: Option<String>,
     pub nmea_udp: Option<String>,
     pub nmea_tag_blocks: Option<bool>,
@@ -475,6 +477,7 @@ pub fn build(
         gsmtap: st.outputs.gsmtap.clone(),
         iridium_satmap: st.outputs.iridium_satmap.clone(),
         http: st.outputs.http.clone(),
+        beast_in: st.outputs.beast_in.clone(),
         map: match &st.outputs.map {
             Some(m) => crate::outputs::map::MapConfig::new(m.style.as_deref(), m.style_url.as_deref(), m.format.as_deref())?,
             None => Default::default(),
@@ -906,6 +909,12 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_beast_in() {
+        let t: OutputsToml = toml::from_str(r#"beast-in = "pi.local:30005""#).unwrap();
+        assert_eq!(t.beast_in.as_deref(), Some("pi.local:30005"));
+    }
 
     /// Configs written for the removed asf-2.0 outputs must still load.
     #[test]
