@@ -38,6 +38,7 @@ pub mod sonde;
 pub mod sonde_summary;
 pub mod station_link;
 pub mod station_uuid;
+pub mod tcp_serve;
 pub mod video_web;
 pub mod zmq;
 

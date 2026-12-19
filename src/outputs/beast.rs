@@ -105,11 +105,11 @@ pub fn format_beast(msg: &Message) -> Vec<Vec<u8>> {
 }
 
 /// Serve Beast frames on `addr` (e.g. `0.0.0.0:30005`).
-pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
+pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("Beast output on {addr}");
-    loop {
-        let (mut sock, peer) = listener.accept().await?;
+    while let Some(accepted) = super::tcp_serve::accept_or_closed(&listener, &mut rx).await {
+        let (mut sock, peer) = accepted?;
         tracing::info!("Beast client connected: {peer}");
         let mut rx = rx.resubscribe();
         tokio::spawn(async move {
@@ -133,6 +133,7 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io
             }
         });
     }
+    Ok(())
 }
 
 #[cfg(test)]
