@@ -24,7 +24,7 @@ pub mod ulcs;
 use chrono::Utc;
 use num_complex::Complex;
 use xng_dsp::rs::ReedSolomon;
-use xng_dsp::{ChannelizedDdc, Ddc, Oversample, SharedDdc};
+use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, Oversample, SharedDdc};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// Internal channel rate (≈4.76 samples/symbol).
@@ -236,8 +236,19 @@ impl ChannelBack {
             }
             None => channel,
         };
+        let bursts = self.demod.process(selected, &self.rs);
+        self.frames(bursts, now)
+    }
+
+    /// End of input: the bursts the demod still holds ([`demod::Vdl2Demod::finish`]).
+    fn finish(&mut self, now: f64) -> Vec<Vdl2Frame> {
+        let bursts = self.demod.finish(&self.rs);
+        self.frames(bursts, now)
+    }
+
+    fn frames(&mut self, bursts: Vec<demod::Burst>, now: f64) -> Vec<Vdl2Frame> {
         let mut out = Vec::new();
-        for burst in self.demod.process(selected, &self.rs) {
+        for burst in bursts {
             for frame in burst.frames {
                 let mut f = self.frames.decode_frame(frame, now);
                 f.rs_corrected = burst.rs_corrected;
@@ -299,6 +310,12 @@ impl Vdl2ChannelDecoder {
         self.back.process(channel, now)
     }
 
+    /// End of input: decode what the demod still holds. Call once, after
+    /// the last `process`.
+    pub fn finish(&mut self) -> Vec<Vdl2Frame> {
+        self.back.finish(self.samples_seen as f64 / self.input_rate)
+    }
+
     pub fn level_dbfs(&self) -> f32 {
         self.back.demod.level_dbfs()
     }
@@ -351,6 +368,7 @@ pub fn shared_front_passband_hz(channel_rate: f64) -> f64 {
 enum Front {
     Channelized(ChannelizedDdc),
     Shared(SharedDdc),
+    FastConv(FastConvDdc),
 }
 
 impl Front {
@@ -358,6 +376,20 @@ impl Front {
         match self {
             Self::Channelized(c) => c.process(input, out),
             Self::Shared(s) => s.process(input, out),
+            Self::FastConv(f) => f.process(input, out),
+        }
+    }
+
+    /// End of stream: emit what the front end still holds. Only the fast
+    /// convolution holds whole blocks back; the filter banks' tails are a
+    /// filter delay, as for a single-channel `Ddc`. True when it emitted.
+    fn flush(&mut self, out: &mut [Vec<Complex<f32>>]) -> bool {
+        match self {
+            Self::FastConv(f) => {
+                f.flush(out);
+                true
+            }
+            Self::Channelized(_) | Self::Shared(_) => false,
         }
     }
 }
@@ -387,9 +419,13 @@ impl Vdl2MultiChannelDecoder {
     /// `input_rate` is the wideband capture rate; `offsets` are each channel's
     /// center relative to the capture center (Hz).
     ///
-    /// Uses the 2× oversampled channelizer front end ([`Oversample::Twice`]),
-    /// falling back to the shared decimation if the channelizer cannot be
-    /// built for this rate/offset set.
+    /// Uses the fast-convolution front end ([`FastConvDdc`]): one FFT per
+    /// block of the capture serves every channel, which costs a fraction of
+    /// a filter bank on the RTL-SDR and Airspy rates people run. Its channel
+    /// filter matches the channelizer's (−6 dB at ±[`CHANNELIZER_PASSBAND_HZ`],
+    /// the same noise bandwidth). Falls back to the 2× oversampled
+    /// channelizer ([`Oversample::Twice`]) when no block size serves the
+    /// rate, then to the shared decimation.
     ///
     /// Not the critically sampled channelizer: its bins must be at least the
     /// 100 kS/s channel rate, so on the 25 kHz VDL2 raster (e.g. the 7-channel
@@ -400,6 +436,9 @@ impl Vdl2MultiChannelDecoder {
     /// decimation (44/44 off-air at every tuning offset, the same 50%-decode
     /// SNR) at about half its CPU (PERF-20).
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
+        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+            return Ok(d);
+        }
         let channel_rate = channel_rate_for(input_rate);
         let front = match ChannelizedDdc::with_oversample(
             input_rate,
@@ -431,6 +470,18 @@ impl Vdl2MultiChannelDecoder {
             channel_rate,
             offsets.len(),
         ))
+    }
+
+    /// Build with the fast-convolution front end explicitly (no fallback).
+    pub fn new_fastconv(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
+        let channel_rate = channel_rate_for(input_rate);
+        let front = Front::FastConv(FastConvDdc::new(
+            input_rate,
+            channel_rate,
+            offsets,
+            CHANNELIZER_PASSBAND_HZ,
+        )?);
+        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
     }
 
     /// Build with the shared-decimation front end explicitly (no fallback).
@@ -483,7 +534,7 @@ impl Vdl2MultiChannelDecoder {
 
     fn with_front(front: Front, input_rate: f64, channel_rate: f64, channels: usize) -> Self {
         let source = match front {
-            Front::Channelized(_) => Selectivity::FrontEnd,
+            Front::Channelized(_) | Front::FastConv(_) => Selectivity::FrontEnd,
             Front::Shared(_) => Selectivity::BackEnd,
         };
         Self {
@@ -509,6 +560,7 @@ impl Vdl2MultiChannelDecoder {
         match &self.front {
             Front::Channelized(c) => format!("channelized {}", c.describe()),
             Front::Shared(_) => "shared".to_string(),
+            Front::FastConv(f) => format!("fastconv {}", f.describe()),
         }
     }
 
@@ -521,8 +573,33 @@ impl Vdl2MultiChannelDecoder {
     /// `(i, frames)` for every channel that produced any, in ascending `i`.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(usize, Vec<Vdl2Frame>)> {
         self.samples_seen += input.len() as u64;
-        let now = self.samples_seen as f64 / self.input_rate;
         self.front.process(input, &mut self.channel_bufs);
+        self.run_backs()
+    }
+
+    /// End of input: decode what the front end still holds (the fast
+    /// convolution's last partial block), then what each channel's demod
+    /// still holds (a timing retry, or a burst cut off). Same output as
+    /// [`Self::process`]: ascending `i`. Call once, after the last `process`.
+    pub fn finish(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
+        let mut out = if self.front.flush(&mut self.channel_bufs) { self.run_backs() } else { Vec::new() };
+        let now = self.samples_seen as f64 / self.input_rate;
+        for (i, back) in self.backs.iter_mut().enumerate() {
+            let frames = back.finish(now);
+            if frames.is_empty() {
+                continue;
+            }
+            match out.iter_mut().find(|(j, _)| *j == i) {
+                Some((_, held)) => held.extend(frames),
+                None => out.push((i, frames)),
+            }
+        }
+        out.sort_by_key(|(i, _)| *i);
+        out
+    }
+
+    fn run_backs(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
+        let now = self.samples_seen as f64 / self.input_rate;
         let mut out = Vec::new();
         for (i, (back, buf)) in self.backs.iter_mut().zip(&self.channel_bufs).enumerate() {
             let frames = back.process(buf, now);
@@ -532,6 +609,7 @@ impl Vdl2MultiChannelDecoder {
         }
         out
     }
+
 
     /// Demod level (dBFS) for channel `i`.
     pub fn level_dbfs(&self, i: usize) -> f32 {
