@@ -362,6 +362,10 @@ pub fn load(path: &Path) -> anyhow::Result<StationFile> {
     if let Some(af) = &f.outputs.airframes {
         af.check().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     }
+    if let Some(addr) = &f.outputs.beast_in {
+        crate::outputs::beast_in::check_addr(addr)
+            .map_err(|e| anyhow::anyhow!("{}: beast-in: {e}", path.display()))?;
+    }
     for (i, sess) in f.sessions.iter().enumerate() {
         anyhow::ensure!(
             sess.sdr.is_some() ^ sess.file.is_some(),
@@ -925,6 +929,22 @@ mod tests {
     fn parses_beast_in() {
         let t: OutputsToml = toml::from_str(r#"beast-in = "pi.local:30005""#).unwrap();
         assert_eq!(t.beast_in.as_deref(), Some("pi.local:30005"));
+    }
+
+    #[test]
+    fn load_rejects_a_beast_in_without_a_port() {
+        let path = std::env::temp_dir().join(format!("xng-beast-in-{}.toml", std::process::id()));
+        let load_with = |addr: &str| {
+            let text = format!(
+                "station-id = \"T\"\n[outputs]\nbeast-in = \"{addr}\"\n[[session]]\nmode = \"acars\"\nfile = \"x.cu8\"\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            load(&path)
+        };
+        load_with("pi.local:30005").unwrap();
+        let err = load_with("pi.local").err().expect("no port").to_string();
+        assert!(err.contains("beast-in") && err.contains("HOST:PORT"), "{err}");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A device-string Airspy gain is the shared radio's whatever the
