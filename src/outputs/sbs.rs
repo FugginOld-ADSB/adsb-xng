@@ -50,11 +50,11 @@ pub fn format_sbs(msg: &Message) -> Option<String> {
 }
 
 /// Serve SBS lines on `addr` (e.g. `0.0.0.0:30003`).
-pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
+pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("SBS (BaseStation) output on {addr}");
-    loop {
-        let (mut sock, peer) = listener.accept().await?;
+    while let Some(accepted) = super::tcp_serve::accept_or_closed(&listener, &mut rx).await {
+        let (mut sock, peer) = accepted?;
         tracing::info!("SBS client connected: {peer}");
         let mut rx = rx.resubscribe();
         tokio::spawn(async move {
@@ -73,6 +73,7 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io
             }
         });
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -9,14 +9,14 @@ use tokio::sync::broadcast;
 use xng_types::{Message, MessageBody};
 
 pub async fn run(
-    rx: broadcast::Receiver<Arc<Message>>,
+    mut rx: broadcast::Receiver<Arc<Message>>,
     addr: String,
     tag_blocks: bool,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("NMEA TCP output on {addr}");
-    loop {
-        let (mut sock, peer) = listener.accept().await?;
+    while let Some(accepted) = super::tcp_serve::accept_or_closed(&listener, &mut rx).await {
+        let (mut sock, peer) = accepted?;
         tracing::info!("NMEA client connected: {peer}");
         let mut rx = rx.resubscribe();
         tokio::spawn(async move {
@@ -52,4 +52,5 @@ pub async fn run(
             }
         });
     }
+    Ok(())
 }
