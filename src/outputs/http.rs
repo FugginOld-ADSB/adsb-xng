@@ -121,6 +121,8 @@ struct Dash {
     /// Aircraft from the `--beast-in` feed, in a store of their own so they
     /// stay out of the exports, message log, counts and alerts.
     remote: Option<Box<Dash>>,
+    /// In the remote store: unix secs of the last expiry sweep from the feed.
+    swept: u64,
 }
 
 impl Dash {
@@ -1160,6 +1162,8 @@ fn merge_aircraft(
         o.insert(k.clone(), v.clone());
     }
     if let Some((la, lo)) = pos {
+        // `seen` is the last message; the page compares position times.
+        o.insert("pos_seen".into(), json!(now_s()));
         push_trail(o, la, lo);
     }
 
@@ -1237,6 +1241,12 @@ fn is_link_housekeeping(m: &Message) -> bool {
 fn update_remote(d: &mut Dash, m: &Message) {
     if let Some(remote) = &mut d.remote {
         update(remote, m);
+        // `snapshot_value` expires too, but an unattended station is never polled.
+        let now = now_s();
+        if now.saturating_sub(remote.swept) >= 60 {
+            expire_aircraft(remote, now.saturating_sub(EXPIRE_S));
+            remote.swept = now;
+        }
     }
 }
 
@@ -2795,6 +2805,56 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn pos_seen_is_the_time_of_the_last_position_not_the_last_message() {
+        let mut d = Dash::default();
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().is_some());
+        d.aircraft.get_mut("40621D").unwrap()["pos_seen"] = json!(1);
+        update(&mut d, &mode_s("40621D", None));
+        assert_eq!(d.aircraft["40621D"]["pos_seen"], 1);
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().unwrap() > 1);
+    }
+
+    fn mode_s(icao: &str, pos: Option<(f64, f64)>) -> Message {
+        msg(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some(icao.into()),
+                callsign: None,
+                altitude_ft: Some(38000),
+                squawk: None,
+                lat: pos.map(|p| p.0),
+                lon: pos.map(|p| p.1),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        )
+    }
+
+    #[test]
+    fn an_unpolled_remote_store_still_expires() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        update(&mut d, &mode_s("AAAAAA", None));
+        d.aircraft.get_mut("AAAAAA").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("111111", None));
+        d.remote.as_mut().unwrap().aircraft.get_mut("111111").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("222222", None));
+        // Swept under a minute ago: not again yet.
+        assert_eq!(d.remote.as_ref().unwrap().aircraft.len(), 2);
+        d.remote.as_mut().unwrap().swept = now_s() - 60;
+        update_remote(&mut d, &mode_s("222222", None));
+        let left: Vec<&String> = d.remote.as_ref().unwrap().aircraft.keys().collect();
+        assert_eq!(left, ["222222"]);
+        assert!(d.aircraft.contains_key("AAAAAA"), "the local store is left to the poll");
     }
 
     #[test]

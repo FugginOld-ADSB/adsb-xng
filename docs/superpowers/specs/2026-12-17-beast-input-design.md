@@ -42,9 +42,10 @@ the xng web dashboard, behind a toggle. Display only.
   into the local one, so no output can pick them up. `/api/state` returns
   them as `remote_aircraft`.
 - **Page:** with the box ticked, remote aircraft are drawn with the local
-  ones, joined by ICAO address. Local values win; remote values fill gaps.
-  Unticked, the page shows only what xng received itself. The connection
-  stays up.
+  ones, joined by ICAO address. Position (lat, lon, trail) and altitude come
+  from whichever side updated the position more recently; ties and every
+  other field are local-wins, and remote values fill gaps. Unticked, the page
+  shows only what xng received itself. The connection stays up.
 - **Aircraft only:** remote frames do not appear in the message log, message
   counts or emergency alerts.
 

@@ -331,7 +331,7 @@ struct OutputOpts {
     #[arg(long)]
     beast: Option<String>,
     /// Show a remote Beast feed (HOST:PORT) on the web dashboard only; needs --http. Never forwarded to any output
-    #[arg(long)]
+    #[arg(long, value_parser = outputs::beast_in::check_addr)]
     beast_in: Option<String>,
     /// Serve raw NMEA AIVDM over TCP (e.g. 0.0.0.0:10110)
     #[arg(long)]
@@ -1320,4 +1320,16 @@ fn listen(
                     airband: airband_session,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beast_in_flag_needs_a_host_and_a_port() {
+        let parse = |a: &str| Cli::try_parse_from(["xng", "extern", "--format", "acarsdec", "--beast-in", a]);
+        assert!(parse("pi.local:30005").is_ok());
+        assert!(parse("pi.local").is_err());
+    }
 }
