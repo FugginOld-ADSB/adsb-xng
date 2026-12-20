@@ -21,7 +21,7 @@ on:
       - "docs/**"
       - "LICENSE-*"
   pull_request:
-    branches: [ "master" ]
+    branches: [ "master", "dev/ci-upstream-base" ]
     paths-ignore:
       - "**.md"
       - "docs/**"
