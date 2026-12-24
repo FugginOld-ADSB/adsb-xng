@@ -124,6 +124,31 @@ impl QuicSettings {
             instance_tag: String::new(),
         }))
     }
+
+    /// What would fail every connect, found now instead: an endpoint that
+    /// is not `host:port` (a host name or a bracketed IPv6 address).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let shaped = self
+            .endpoint
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| {
+                !host.is_empty()
+                    && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+                    && port.parse::<u16>().is_ok_and(|p| p != 0)
+            });
+        anyhow::ensure!(shaped, "quic-endpoint must be host:port, got {:?}", self.endpoint);
+        Ok(())
+    }
+
+    /// What would stop the uplink at start: a CA file it cannot read. The
+    /// path is read as it stands, so relative paths must be resolved first.
+    /// The insecure mode reads no file.
+    pub fn validate_trust(&self) -> anyhow::Result<()> {
+        if !self.insecure {
+            Dialer::new(self)?;
+        }
+        Ok(())
+    }
 }
 
 /// xng's own normalized message JSON, for modes without a native Airframes
@@ -358,7 +383,28 @@ pub struct Declared {
     pub decoder: (String, String),
 }
 
+fn offers_telemetry(ingests: Option<&[(String, String)]>) -> bool {
+    ingests.is_some_and(|list| list.iter().any(|(f, m)| f == XNG_FORMAT && m == "iridium"))
+}
+
 impl Declared {
+    // ACARS and telemetry share a receiver identity but have separate
+    // formats and stream keys. Refresh both on UUID correction/reconnect.
+    fn specs(&self, ingests: Option<&[(String, String)]>) -> Vec<FeedSpec> {
+        let mut specs = Vec::new();
+        if let Some(format) = choose_format(self.mode, ingests) {
+            if self.mode != Mode::Iridium || format != XNG_FORMAT {
+                specs.push(self.spec(format));
+            }
+        }
+        if self.mode == Mode::Iridium && offers_telemetry(ingests) {
+            let mut spec = self.spec(XNG_FORMAT);
+            spec.key.push_str(":telemetry");
+            specs.push(spec);
+        }
+        specs
+    }
+
     fn spec(&self, format: &'static str) -> FeedSpec {
         FeedSpec {
             key: self.key.clone(),
@@ -557,6 +603,17 @@ pub struct LinkStatus {
     pub last_disconnect: String,
 }
 
+/// What [`Uplink::send`] did with a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// The feed's writer took it, or the feed holds it until the gateway opens it.
+    Taken,
+    /// Not now; a later try may take it.
+    Retry,
+    /// Not through the gateway: send it the per-port way, or drop it.
+    Refused,
+}
+
 /// Handle to the uplink task.
 pub struct Uplink {
     tx: mpsc::Sender<Item>,
@@ -667,17 +724,22 @@ impl Uplink {
         }
     }
 
-    /// Writes one message to its feed. Returns true once the feed's writer
+    /// Writes one message to its feed. [`Sent::Taken`] once the feed's writer
     /// took it (or, with `hold`, the feed holds it until the gateway opens
-    /// it). False: send it the per-port way instead (not connected, feed not
-    /// open yet, refused, closed, or its queue full).
+    /// it). Otherwise the caller decides: [`Sent::Refused`] is for the
+    /// per-port way (feed not offered, refused, or the message too big);
+    /// [`Sent::Retry`] is a message that may well be taken a moment later (not
+    /// connected, the writer's queue full or its stream ended, the hold full).
     ///
     /// `hold` is for gateway-only modes, which have no per-port path: their
     /// first messages wait (up to [`HOLD_MAX`]) for the gateway to accept
     /// the feed instead of being dropped.
-    pub fn send(&self, spec: &FeedSpec, capture_us: u64, msg: Vec<u8>, hold: bool) -> bool {
-        if !self.shared.connected.load(Ordering::Relaxed) || msg.len() > MAX_MESSAGE {
-            return false;
+    pub fn send(&self, spec: &FeedSpec, capture_us: u64, msg: Vec<u8>, hold: bool) -> Sent {
+        if msg.len() > MAX_MESSAGE {
+            return Sent::Refused;
+        }
+        if !self.shared.connected.load(Ordering::Relaxed) {
+            return Sent::Retry;
         }
         let feed = {
             let mut feeds = self.shared.feeds.lock().unwrap();
@@ -685,8 +747,10 @@ impl Uplink {
                 Some(f) => f.clone(),
                 None => {
                     let f = Arc::new(Feed::new(spec.clone()));
-                    if self.tx.try_send(Item { spec: spec.clone() }).is_err() {
-                        return false;
+                    match self.tx.try_send(Item { spec: spec.clone() }) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => return Sent::Retry,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Sent::Refused,
                     }
                     feeds.insert(spec.key.clone(), f.clone());
                     f
@@ -695,34 +759,44 @@ impl Uplink {
         };
         feed.decoded.fetch_add(1, Ordering::Relaxed);
         feed.last_us.store(capture_us, Ordering::Relaxed);
-        let payload = data_payload(capture_us, &msg);
+        let sent = self.offer(spec, &feed, &data_payload(capture_us, &msg), hold);
+        if sent == Sent::Retry {
+            // Offered again later: it is decoded once.
+            feed.decoded.fetch_sub(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    fn offer(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8], hold: bool) -> Sent {
         match feed.state.load(Ordering::Relaxed) {
-            OPEN_OK => self.write_open(spec, &feed, &payload),
+            OPEN_OK => self.write_open(spec, feed, payload),
             PENDING if hold => {
                 let mut held = feed.held.lock().unwrap();
                 // OPENED may have arrived meanwhile (it flushes under this lock).
                 if feed.state.load(Ordering::Relaxed) == OPEN_OK {
                     drop(held);
-                    return self.write_open(spec, &feed, &payload);
+                    return self.write_open(spec, feed, payload);
                 }
                 if held.len() >= HOLD_MAX {
                     feed.dropped.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    return Sent::Retry;
                 }
-                held.push(payload);
-                true
+                held.push(payload.to_vec());
+                Sent::Taken
             }
-            _ => false,
+            _ => Sent::Refused,
         }
     }
 
-    fn write_open(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8]) -> bool {
+    fn write_open(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8]) -> Sent {
         match feed.write(payload) {
-            Ok(taken) => taken,
+            Ok(true) => Sent::Taken,
+            // The queue is full (the link's own frames share it).
+            Ok(false) => Sent::Retry,
             Err(()) => {
                 // Its stream ended: forget it, so the next message reopens it.
                 self.shared.forget(&spec.key, feed);
-                false
+                Sent::Retry
             }
         }
     }
@@ -737,9 +811,8 @@ impl Uplink {
         if !self.shared.connected.load(Ordering::Relaxed) {
             return; // opened by the session once connected
         }
-        for d in feeds {
-            let Some(format) = self.wire_format(d.mode) else { continue };
-            let spec = d.spec(format);
+        let ingests = self.ingests();
+        for spec in feeds.iter().flat_map(|d| d.specs(ingests.as_deref())) {
             let mut map = self.shared.feeds.lock().unwrap();
             if let Some(f) = map.get(&spec.key) {
                 f.restation(&spec.station_ident, spec.station_uuid.as_deref());
@@ -757,6 +830,12 @@ impl Uplink {
     /// native formats.
     pub fn wire_format(&self, mode: Mode) -> Option<&'static str> {
         choose_format(mode, self.shared.ingests.lock().unwrap().as_deref())
+    }
+
+    /// Iridium telemetry needs an explicit advertisement, even when the
+    /// native toolkit feed for the same receiver is already open.
+    pub fn takes_iridium_telemetry(&self) -> bool {
+        offers_telemetry(self.shared.ingests.lock().unwrap().as_deref())
     }
 
     /// The (format, mode) pairs the gateway last listed.
@@ -814,11 +893,24 @@ impl Shared {
             .collect();
         // Feeds this process runs that are not on the connection (it is
         // down, or the gateway does not take their mode).
+        let ingests = self.ingests.lock().unwrap().clone();
         for d in self.declared.lock().unwrap().iter() {
-            if !feeds.contains_key(&d.key) {
+            let specs = d.specs(ingests.as_deref());
+            if specs.is_empty() && !feeds.contains_key(&d.key) {
                 list.push(json!({
                     "key": d.key,
                     "state": if link.connected { "not_taken" } else { "disconnected" },
+                    "mode": d.mode.as_str(),
+                    "station_ident": d.station_ident,
+                    "station_uuid": d.station_uuid,
+                }));
+            }
+            // A forgotten stream is retried on the next declaration. Keep
+            // the missing format visible even if its sibling is still open.
+            for spec in specs.iter().filter(|s| !feeds.contains_key(&s.key)) {
+                list.push(json!({
+                    "key": spec.key, "format": spec.format,
+                    "state": if link.connected { "opening" } else { "disconnected" },
                     "mode": d.mode.as_str(),
                     "station_ident": d.station_ident,
                     "station_uuid": d.station_uuid,
@@ -1424,9 +1516,7 @@ async fn session(
     // (connected, nothing heard yet) before its first message.
     let declared = shared.declared.lock().unwrap().clone();
     let ingests = shared.ingests.lock().unwrap().clone();
-    for d in declared {
-        let Some(format) = choose_format(d.mode, ingests.as_deref()) else { continue };
-        let spec = d.spec(format);
+    for spec in declared.iter().flat_map(|d| d.specs(ingests.as_deref())) {
         let feed = {
             let mut map = shared.feeds.lock().unwrap();
             if map.contains_key(&spec.key) {
@@ -2117,7 +2207,7 @@ mod tests {
         assert_eq!(up.shared.status()["feeds"][0]["station_uuid"], "99999999-2222-3333-4444-555555555555");
 
         // Its messages go on the same feed (no second OPEN).
-        assert!(up.send(&test_spec(), 7, b"{}".to_vec(), false));
+        assert_eq!(up.send(&test_spec(), 7, b"{}".to_vec(), false), Sent::Taken);
         let (t, p) = next_frame(&mut seen).await;
         assert_eq!((t, p[2]), (STREAM, DATA));
 
@@ -2280,6 +2370,29 @@ mod tests {
     }
 
     #[test]
+    fn iridium_declarations_follow_both_formats_and_station_updates() {
+        let mut d = test_declared();
+        d.mode = Mode::Iridium;
+        let telemetry = ("xng".to_string(), "iridium".to_string());
+        let native = ("iridium-toolkit".to_string(), "iridium".to_string());
+        let only = d.specs(Some(std::slice::from_ref(&telemetry)));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].key, format!("{}:telemetry", d.key));
+        let feeds = HashMap::from([(only[0].key.clone(), Arc::new(Feed::new(only[0].clone())))]);
+        assert!(only.iter().all(|s| feeds.contains_key(&s.key)));
+        assert_eq!(d.specs(None)[0].format, "iridium-toolkit");
+        d.station_uuid = Some("corrected".into());
+        let both = d.specs(Some(&[native, telemetry]));
+        assert_eq!(both.len(), 2);
+        let missing: Vec<_> = both.iter().filter(|s| !feeds.contains_key(&s.key)).collect();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].format, "iridium-toolkit");
+        assert_eq!(both[0].key, d.key);
+        assert_eq!(both[1].key, only[0].key);
+        assert!(both.iter().all(|s| s.station_uuid == d.station_uuid));
+    }
+
+    #[test]
     fn formats_follow_the_gateway_list() {
         let w = json!({ "ingests": [
             { "format": "acarsdec", "mode": "acars" },
@@ -2343,5 +2456,105 @@ mod tests {
         assert_eq!(format_for(Mode::Ais), Some("aiscatcher"));
         assert_eq!(format_for(Mode::Sonde), Some("payload-summary"));
         assert_eq!(format_for(Mode::Adsb), None);
+    }
+
+    /// An uplink that is connected, with no network: a test puts feeds in it.
+    fn bare_uplink() -> (Uplink, mpsc::Receiver<Item>) {
+        let (tx, rx) = mpsc::channel(8);
+        let shared = Arc::new(Shared {
+            connected: AtomicBool::new(true),
+            feeds: Mutex::new(HashMap::new()),
+            link: Mutex::new(LinkStatus::default()),
+            ingests: Mutex::new(None),
+            clock: Mutex::new(unknown_clock()),
+            declared: Mutex::new(Vec::new()),
+            endpoint: String::new(),
+            started: Instant::now(),
+            writers: Mutex::new(Vec::new()),
+            input_ended: AtomicBool::new(false),
+            ended: tokio::sync::Notify::new(),
+        });
+        (Uplink { tx, shared, task: tokio::spawn(async {}) }, rx)
+    }
+
+    /// Puts a feed for `spec` in `up`, in `state`, with `writer` as its queue.
+    fn put_feed(up: &Uplink, spec: &FeedSpec, state: u8, writer: Option<mpsc::Sender<Vec<u8>>>) -> Arc<Feed> {
+        let feed = Arc::new(Feed::new(spec.clone()));
+        feed.state.store(state, Ordering::Relaxed);
+        *feed.writer.lock().unwrap() = writer.map(|tx| (tx, None));
+        up.shared.feeds.lock().unwrap().insert(spec.key.clone(), feed.clone());
+        feed
+    }
+
+    // The link's own frames (STATS) share the feed writer's queue, so a feed
+    // that had room a moment ago can be full when the message is written.
+    #[tokio::test]
+    async fn a_writer_with_no_room_is_a_retry_and_the_message_is_not_counted() {
+        let (up, _items) = bare_uplink();
+        let spec = test_spec();
+        let (tx, _frames) = mpsc::channel(1);
+        tx.try_send(vec![]).unwrap();
+        let feed = put_feed(&up, &spec, OPEN_OK, Some(tx));
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry);
+        assert_eq!(feed.decoded.load(Ordering::Relaxed), 0, "counted when it is taken, not each try");
+    }
+
+    #[tokio::test]
+    async fn an_ended_writer_is_a_retry_and_the_next_message_reopens_the_feed() {
+        let (up, mut items) = bare_uplink();
+        let spec = test_spec();
+        let (tx, frames) = mpsc::channel(4);
+        drop(frames);
+        put_feed(&up, &spec, OPEN_OK, Some(tx));
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry);
+        assert!(up.shared.feeds.lock().unwrap().get(&spec.key).is_none(), "the ended feed is forgotten");
+        assert_eq!(up.send(&spec, 2, b"{}".to_vec(), true), Sent::Taken);
+        assert_eq!(items.try_recv().unwrap().spec.key, spec.key, "a new OPEN is asked for");
+    }
+
+    #[tokio::test]
+    async fn what_the_gateway_cannot_take_is_refused_and_what_may_fit_later_is_a_retry() {
+        let (up, _items) = bare_uplink();
+        let spec = test_spec();
+        assert_eq!(up.send(&spec, 1, vec![0; MAX_MESSAGE + 1], true), Sent::Refused, "too big for a frame");
+        let feed = put_feed(&up, &spec, PENDING, None);
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), false), Sent::Refused, "no hold: per port");
+        *feed.held.lock().unwrap() = vec![Vec::new(); HOLD_MAX];
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry, "the hold is full");
+        up.shared.connected.store(false, Ordering::Relaxed);
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry, "not connected");
+    }
+
+    // A message that waits for its feed is not lost because the feed's stream
+    // ended after the room check: it stays, in order, and the reopened feed
+    // takes it.
+    #[tokio::test]
+    async fn a_waiting_message_whose_feed_ended_stays_for_the_reopened_feed() {
+        use crate::outputs::airframes::{message_feed_key, send_waiting, AirframesTarget, Proto, Waiting};
+        let (up, _items) = bare_uplink();
+        *up.shared.ingests.lock().unwrap() = Some(vec![(XNG_FORMAT.into(), Mode::Ble.as_str().into())]);
+        let target = AirframesTarget { host: String::new(), port: 0, proto: Proto::Gateway, station_id: "XX-TEST".into(), station_uuid: None };
+        let msgs: Vec<_> = (0..3).map(|n| test_message_n(Mode::Ble, n)).collect();
+        let key = message_feed_key(&msgs[0], None, &target);
+        // The stream ended, but nothing has noticed: the feed still shows room.
+        let (tx, frames) = mpsc::channel(4);
+        drop(frames);
+        put_feed(&up, &FeedSpec { key: key.clone(), ..test_spec() }, OPEN_OK, Some(tx));
+        let mut waiting: std::collections::VecDeque<Waiting> =
+            msgs.iter().map(|m| (m.clone(), None, target.clone(), std::time::Instant::now())).collect();
+        let (mut via, mut dropped) = (0, 0);
+        send_waiting(&up, &mut waiting, &mut via, &mut dropped);
+        assert_eq!((waiting.len(), via, dropped), (3, 0, 0), "none lost, none sent past the one that failed");
+        send_waiting(&up, &mut waiting, &mut via, &mut dropped);
+        assert_eq!((waiting.len(), via, dropped), (0, 3, 0));
+        let feed = up.shared.feeds.lock().unwrap().get(&key).unwrap().clone();
+        let order: Vec<u64> = feed
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| serde_json::from_slice::<Value>(&p[8..]).unwrap()["message"]["frequency_hz"].as_u64().unwrap())
+            .collect();
+        assert_eq!(order, vec![0, 1, 2], "in order");
     }
 }

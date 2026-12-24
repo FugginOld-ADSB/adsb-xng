@@ -10,11 +10,11 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use num_complex::Complex;
-use xng_sdr::{IqSource, SdrError, SharedBlock};
+use xng_sdr::{IqSource, SdrError, SharedBlock, TransformJob};
 use xng_types::Mode;
 
 use crate::commands::scan::{self, RateCaps};
@@ -333,29 +333,46 @@ pub fn plan(
     })
 }
 
-/// Overlap-save block geometry `(N, V)` for a shared capture whose ACARS and
-/// VDL2 sessions read one fast-convolution transform, or None when fewer
+/// Overlap-save block geometry `(N, V)` for a shared capture whose
+/// multi-channel ACARS, VDL2, Aero, STD-C and airband sessions read one
+/// fast-convolution transform, or None when fewer
 /// than two would (one gains nothing from sharing). `XNG_SHARED_FFT=0`
 /// turns sharing off (each session transforms the capture itself, for A/B
-/// runs), as does `XNG_FASTCONV=0` (no fast convolution at all).
+/// runs; airband, which has no transform of its own, goes back to its
+/// channelizer), as does `XNG_FASTCONV=0` (no fast convolution at all).
 pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, usize)> {
     if !xng_dsp::fastconv::enabled() || std::env::var("XNG_SHARED_FFT").as_deref() == Ok("0") {
         return None;
     }
+    // Airband settles for its own channelizer at a rate no block serves it
+    // together with the others, rather than cost them their shared transform.
+    blocks_for(members, plan, |_| true).or_else(|| blocks_for(members, plan, |mode| mode != Mode::Airband))
+}
+
+/// [`fastconv_blocks`] for the sessions whose mode `takes_part`.
+fn blocks_for(members: &[Member], plan: &SharedPlan, takes_part: impl Fn(Mode) -> bool) -> Option<(usize, usize)> {
     let mut uses = Vec::new();
     let mut offsets = Vec::new();
     for (m, chans) in members.iter().zip(&plan.channels) {
         // Only sessions that collapse into a multi-channel decoder read the
         // spectrum; the rest take the blocks' samples as plain IQ.
-        if chans.len() < 2 {
+        if chans.len() < 2 || !takes_part(m.mode) {
             continue;
         }
         let u = match m.mode {
             Mode::AcarsPoa => xng_mode_acars::AcarsMultiChannelDecoder::FASTCONV_USE,
             Mode::Vdl2 => xng_mode_vdl2::Vdl2MultiChannelDecoder::fastconv_use(plan.sample_rate),
+            Mode::AeroL => xng_mode_aero::multi::AeroMultiChannelDecoder::FASTCONV_USE,
+            Mode::StdC => xng_mode_stdc::multi::StdcMultiChannelDecoder::FASTCONV_USE,
+            Mode::Airband => xng_mode_airband::AirbandMultiChannelDecoder::FASTCONV_USE,
             _ => continue,
         };
         uses.push(u);
+        // Blocks are picked to put channels on bins. 8.33 kHz airband channels
+        // rarely can be, and must not cost the other sessions theirs.
+        if m.mode == Mode::Airband {
+            continue;
+        }
         offsets.extend(chans.iter().map(|&f| f as f64 - plan.center_hz as f64));
     }
     if uses.len() < 2 {
@@ -369,6 +386,16 @@ pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, 
 
 /// Chunks each reader may fall behind before it starts losing them.
 const QUEUE: usize = 32;
+/// Most threads transforming one radio's shared blocks.
+const TRANSFORM_THREADS: usize = 2;
+/// Most shared-block samples a reader's queue may hold: long blocks queue
+/// fewer deep, so a stalled reader can't pin hundreds of megabytes.
+const QUEUE_SAMPLES: usize = QUEUE << 18;
+
+/// How many chunks, or `n`-sample blocks, a reader's queue holds.
+fn queue_depth(blocks: Option<(usize, usize)>) -> usize {
+    blocks.map_or(QUEUE, |(n, _)| (QUEUE_SAMPLES / n).clamp(4, QUEUE))
+}
 /// Samples read from the radio per chunk.
 const CHUNK: usize = 65_536;
 
@@ -399,6 +426,10 @@ struct Handle {
     rate: f64,
     center: u64,
     blocks: Option<(usize, usize)>,
+    /// The reader wants the blocks' transforms ([`IqSource::use_spectrum`]).
+    spectrum: bool,
+    // The station creates its stop flag after opening the shared capture.
+    stop: Arc<OnceLock<Arc<AtomicBool>>>,
     /// Set when the reader stopped on an error (otherwise end of stream).
     failure: Arc<Mutex<Option<String>>>,
     /// Set while the radio is lost and being reopened.
@@ -478,9 +509,22 @@ impl IqSource for Handle {
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.blocks
     }
+    fn use_spectrum(&mut self) {
+        self.spectrum = true;
+    }
+    fn drain_on_stop(&mut self, stop: Arc<AtomicBool>) -> bool {
+        self.blocks.is_some() && Arc::ptr_eq(self.stop.get_or_init(|| stop.clone()), &stop)
+    }
     fn read_block(&mut self) -> Result<Arc<SharedBlock>, SdrError> {
         match self.recv()? {
-            Chunk::Block(b) => Ok(b),
+            Chunk::Block(b) => {
+                // Here rather than in the session, whose time between reads
+                // is what the load meter takes for work.
+                if self.spectrum {
+                    b.wait_transform();
+                }
+                Ok(b)
+            }
             Chunk::Iq(_) => Err(SdrError::Config("this shared capture hands out plain chunks".into())),
         }
     }
@@ -519,13 +563,7 @@ impl Blocker {
         let mut next = Vec::with_capacity(self.n);
         next.extend_from_slice(&self.cur[self.n - self.v..]);
         let samples = std::mem::replace(&mut self.cur, next);
-        each(Arc::new(SharedBlock {
-            index: self.index,
-            samples,
-            overlap: self.v,
-            real,
-            spectrum: std::sync::OnceLock::new(),
-        }));
+        each(Arc::new(SharedBlock::new(self.index, samples, self.v, real)));
         self.index += 1;
     }
 
@@ -538,6 +576,55 @@ impl Blocker {
         self.emit(real, each);
         self.cur.resize(self.n, Complex::new(0.0, 0.0));
         self.emit(0, each);
+    }
+}
+
+/// Threads computing shared blocks' transforms ahead of the sessions. Left to
+/// the sessions, the largest single piece of the work lands on whichever gets
+/// to a block first, on top of its own; two threads taking blocks in turn
+/// leave no core with more than half of it.
+struct Transforms {
+    txs: Vec<SyncSender<TransformJob>>,
+    next: usize,
+}
+
+impl Transforms {
+    /// `threads` of them for `n`-sample blocks (0: no blocks to transform).
+    fn start(n: usize, threads: usize) -> Self {
+        let txs = (0..if n == 0 { 0 } else { threads })
+            .filter_map(|_| {
+                let (tx, rx) = sync_channel::<TransformJob>(queue_depth(Some((n, 0))));
+                std::thread::Builder::new()
+                    .name("xng-transform".into())
+                    .spawn(move || {
+                        let mut t = xng_dsp::BlockTransform::new(n);
+                        while let Ok(job) = rx.recv() {
+                            job.run(|x| t.transform(x));
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            })
+            .collect();
+        Self { txs, next: 0 }
+    }
+
+    /// Give `block` to the sessions with `send`, which says whether any took
+    /// it, and then its transform to a thread. The job exists from before the
+    /// block is sent, so that a session waits for it, and is dropped (which
+    /// lets them go on) if no session took the block or the thread's queue is
+    /// full.
+    fn hand_out(&mut self, block: Arc<SharedBlock>, send: impl FnOnce(Arc<SharedBlock>) -> bool) {
+        let Some(tx) = self.txs.get(self.next) else {
+            send(block);
+            return;
+        };
+        let job = TransformJob::new(block.clone());
+        if !send(block) {
+            return;
+        }
+        self.next = (self.next + 1) % self.txs.len();
+        let _ = tx.try_send(job);
     }
 }
 
@@ -558,12 +645,13 @@ pub fn split(
 ) -> Vec<Box<dyn IqSource>> {
     let rate = source.sample_rate();
     let center = source.center_freq_hz();
+    let stop = Arc::new(OnceLock::new());
     let failure = Arc::new(Mutex::new(None));
     let waiting = Arc::new(AtomicBool::new(false));
     let mut txs: Vec<Option<SyncSender<Chunk>>> = Vec::with_capacity(n);
     let mut out: Vec<Box<dyn IqSource>> = Vec::with_capacity(n);
     for _ in 0..n {
-        let (tx, rx) = sync_channel(QUEUE);
+        let (tx, rx) = sync_channel(queue_depth(blocks));
         txs.push(Some(tx));
         out.push(Box::new(Handle {
             rx,
@@ -571,6 +659,8 @@ pub fn split(
             rate,
             center,
             blocks,
+            spectrum: false,
+            stop: stop.clone(),
             failure: failure.clone(),
             waiting: waiting.clone(),
         }));
@@ -581,6 +671,10 @@ pub fn split(
             let mut errors = 0u32;
             let mut dropped = vec![0u64; txs.len()];
             let mut blocker = blocks.map(|(n, v)| Blocker::new(n, v));
+            let mut transforms = Transforms::start(
+                blocks.map_or(0, |(n, _)| n),
+                (xng_dsp::decode_threads() / 2).min(TRANSFORM_THREADS),
+            );
             // Plain chunks handed out, oldest first. Every reader takes
             // chunks in order, so the oldest is the first to come free; once
             // no reader holds it any more it is read into again. Past `keep`
@@ -589,14 +683,24 @@ pub fn split(
             let keep = txs.len() * (QUEUE + 2) + 2;
             let mut sent: VecDeque<Arc<Vec<Complex<f32>>>> = VecDeque::with_capacity(keep + 1);
             let mut spare: Option<Vec<Complex<f32>>> = None;
-            let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| {
+            let stopping = || stop.get().is_some_and(|flag| flag.load(Ordering::Relaxed));
+            // Whether any reader took the chunk.
+            let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| -> bool {
+                let mut taken = false;
                 for (k, slot) in txs.iter_mut().enumerate() {
                     let Some(tx) = slot else { continue };
-                    let gone = if lossless {
-                        tx.send(chunk.clone()).is_err()
+                    // Once stopping, readers drain to EOF. Wait for queue space
+                    // so a full live queue cannot discard the final blocks.
+                    let gone = if lossless || stopping() {
+                        let sent = tx.send(chunk.clone()).is_ok();
+                        taken |= sent;
+                        !sent
                     } else {
                         match tx.try_send(chunk.clone()) {
-                            Ok(()) => false,
+                            Ok(()) => {
+                                taken = true;
+                                false
+                            }
                             Err(TrySendError::Full(_)) => {
                                 dropped[k] += 1;
                                 if dropped[k].is_power_of_two() {
@@ -615,9 +719,14 @@ pub fn split(
                         *slot = None;
                     }
                 }
+                taken
             };
             let mut ended = false;
             loop {
+                if stopping() {
+                    ended = true;
+                    break;
+                }
                 let mut buf = spare.take().unwrap_or_else(|| {
                     match sent.front().is_some_and(|c| Arc::strong_count(c) == 1) {
                         // Only this thread hands out clones, so a count of 1
@@ -669,7 +778,9 @@ pub fn split(
                 match &mut blocker {
                     // Blocks hold their own copy (each repeats the overlap).
                     Some(b) => {
-                        b.push(&buf[..got], &mut |blk| send(Chunk::Block(blk), &mut txs));
+                        b.push(&buf[..got], &mut |blk| {
+                            transforms.hand_out(blk, |blk| send(Chunk::Block(blk), &mut txs))
+                        });
                         spare = Some(buf);
                     }
                     None => {
@@ -686,10 +797,11 @@ pub fn split(
                     break;
                 }
             }
-            // A stream that ended (a file, or a radio that stopped answering)
-            // gives up its last samples too.
+            // Flush on EOF, sustained read failure or graceful stop.
             if let (true, Some(b)) = (ended, &mut blocker) {
-                b.finish(&mut |blk| send(Chunk::Block(blk), &mut txs));
+                b.finish(&mut |blk| {
+                    send(Chunk::Block(blk), &mut txs);
+                });
             }
         })
         .expect("spawn shared SDR reader");
@@ -935,6 +1047,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn graceful_stop_drains_a_full_live_queue_and_the_partial_hop() {
+        // Hold the first read until the readers register. Stop during that
+        // read, with enough samples to fill both queues and a partial hop.
+        struct LastRead(Ramp, Receiver<()>, Arc<AtomicBool>);
+        impl IqSource for LastRead {
+            fn sample_rate(&self) -> f64 {
+                self.0.sample_rate()
+            }
+            fn center_freq_hz(&self) -> u64 {
+                self.0.center_freq_hz()
+            }
+            fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+                self.1.recv().map_err(|_| SdrError::Config("unexpected extra read".into()))?;
+                self.2.store(true, Ordering::Relaxed);
+                self.0.read(buf)
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = sync_channel(0);
+        let total = QUEUE * 24 + 7;
+        let src = LastRead(Ramp { n: 0, left: total }, rx, stop.clone());
+        let mut handles = split(Box::new(src), 2, false, "test".into(), Some((32, 8)));
+        for h in &mut handles {
+            assert!(h.drain_on_stop(stop.clone()));
+        }
+        tx.send(()).unwrap();
+        drop(tx);
+        // Leave the second queue full until the first gets the partial block.
+        let mut readers = handles.iter_mut();
+        let first = readers.next().unwrap();
+        let second = readers.next().unwrap();
+        for index in 0..QUEUE {
+            assert_eq!(first.read_block().unwrap().index, index as u64);
+        }
+        let tail = first.read_block().unwrap();
+        assert_eq!(tail.real, 7);
+        let mut got = Vec::new();
+        for _ in 0..=QUEUE {
+            let b = second.read_block().unwrap();
+            got.extend(b.new_samples().iter().map(|s| s.re as usize));
+        }
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+        for h in [first, second] {
+            assert_eq!(h.read_block().unwrap().real, 0);
+            assert!(matches!(h.read_block(), Err(SdrError::EndOfStream)));
+        }
+    }
+
     /// A radio that stops answering mid-block: the samples it delivered
     /// still come out in the last blocks, then readers get its error.
     #[test]
@@ -1077,6 +1238,243 @@ mod tests {
         assert_eq!(fastconv_blocks(&members[..1], &p), None);
     }
 
+    /// An airband session reads the ACARS and VDL2 sessions' transform
+    /// without making their blocks any longer.
+    #[test]
+    fn airband_joins_the_acars_and_vdl2_blocks_without_growing_them() {
+        let khz = |v: &[u64]| -> Vec<u64> { v.iter().map(|f| f * 1_000).collect() };
+        let atc = khz(&[132_100, 133_425, 134_000, 135_325]);
+        let members = [
+            m(Mode::AcarsPoa, &khz(&[129_350, 130_025, 131_550, 131_725])),
+            m(Mode::Vdl2, &khz(&[136_650, 136_975])),
+            m(Mode::Airband, &atc),
+        ];
+        let caps = RateCaps::Discrete(vec![2_500_000, 10_000_000]);
+        let p = plan(&members, &caps, 10e6, 16, Fixed::default()).unwrap();
+        let (n, v) = fastconv_blocks(&members, &p).expect("shared geometry");
+        assert_eq!(Some((n, v)), fastconv_blocks(&members[..2], &p));
+        let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+        let offs: Vec<f64> = p.channels[2].iter().map(|&f| f as f64 - p.center_hz as f64).collect();
+        assert_eq!(offs.len(), atc.len());
+        let cfgs = vec![Default::default(); offs.len()];
+        xng_mode_airband::AirbandMultiChannelDecoder::new_on_plan(fc, &offs, cfgs).unwrap();
+
+        // An 8.33 kHz channel, which no block puts on a bin, doesn't move the
+        // others off theirs.
+        let mut p833 = p.clone();
+        p833.channels[2][0] = 132_108_333;
+        assert_eq!(fastconv_blocks(&members, &p833), Some((n, v)));
+
+        // Airband and one other mode are enough to share.
+        let tail = |k: usize| SharedPlan { channels: p.channels[k..].to_vec(), ..p.clone() };
+        assert!(fastconv_blocks(&members[1..], &tail(1)).is_some());
+        assert_eq!(fastconv_blocks(&members[2..], &tail(2)), None);
+    }
+
+    /// Every reader gets the same transform of every block, in order,
+    /// whichever thread computed it: one of the transform threads, or the
+    /// reader itself when there are none (or their queues are full).
+    #[test]
+    fn transform_threads_give_readers_the_spectrum_they_would_compute() {
+        let (n, v) = (1_000, 250);
+        let total = 40 * (n - v);
+        for threads in [0, 1, 2] {
+            let mut t = Transforms::start(n, threads);
+            assert_eq!(t.txs.len(), threads);
+            let mut blocks = Vec::new();
+            let mut b = Blocker::new(n, v);
+            let x: Vec<Complex<f32>> = (0..total).map(|i| Complex::new((i % 97) as f32, (i % 13) as f32)).collect();
+            b.push(&x, &mut |blk| {
+                t.hand_out(blk, |blk| {
+                    blocks.push(blk);
+                    true
+                })
+            });
+            assert_eq!(blocks.len(), 40);
+            let mut own = xng_dsp::BlockTransform::new(n);
+            for b in &blocks {
+                let want = own.transform(&b.samples);
+                let readers: Vec<_> = (0..2).map(|_| b.clone()).collect();
+                std::thread::scope(|s| {
+                    for r in &readers {
+                        s.spawn(|| {
+                            let got = r.spectrum_or(|x| xng_dsp::BlockTransform::new(n).transform(x));
+                            assert_eq!(got, &want[..], "block {} with {threads} threads", r.index);
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// A transform thread that dies with blocks queued leaves no session
+    /// waiting for them: the sessions compute those transforms.
+    #[test]
+    fn a_dead_transform_thread_leaves_its_blocks_to_the_readers() {
+        let (n, v) = (1_000, 250);
+        let mut blocks = Vec::new();
+        Blocker::new(n, v).push(&vec![Complex::new(1.0, 0.5); 3 * (n - v)], &mut |b| blocks.push(b));
+        let (tx, rx) = sync_channel::<TransformJob>(4);
+        for b in &blocks {
+            tx.send(TransformJob::new(b.clone())).unwrap();
+        }
+        let readers: Vec<_> = blocks
+            .iter()
+            .cloned()
+            .map(|b| {
+                std::thread::spawn(move || {
+                    b.spectrum_or(|x| xng_dsp::BlockTransform::new(x.len()).transform(x)).to_vec()
+                })
+            })
+            .collect();
+        let died = std::thread::spawn(move || rx.recv().unwrap().run(|_| panic!("transform thread dies"))).join();
+        assert!(died.is_err());
+        for (r, b) in readers.into_iter().zip(&blocks) {
+            assert_eq!(r.join().unwrap(), xng_dsp::BlockTransform::new(n).transform(&b.samples));
+        }
+    }
+
+    /// A reader of plain samples gets a block while its transform is still
+    /// outstanding; one that reads the transform gets it when it is there.
+    #[test]
+    fn only_spectrum_readers_wait_for_the_transform() {
+        let mut block = None;
+        Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 750], &mut |b| block = Some(b));
+        let block = block.unwrap();
+        let reader = |spectrum: bool| {
+            let (tx, rx) = sync_channel(1);
+            tx.send(Chunk::Block(block.clone())).unwrap();
+            let mut h = Handle {
+                rx,
+                pending: None,
+                rate: 1.0,
+                center: 0,
+                blocks: Some((1_000, 250)),
+                spectrum: false,
+                stop: Arc::new(OnceLock::new()),
+                failure: Arc::new(Mutex::new(None)),
+                waiting: Default::default(),
+            };
+            if spectrum {
+                h.use_spectrum();
+            }
+            let (done, got) = sync_channel(1);
+            std::thread::spawn(move || done.send(h.read_block().unwrap().spectrum.get().is_some()));
+            got
+        };
+        let job = TransformJob::new(block.clone());
+        // Would hang if it waited: the job is held right here.
+        assert!(!reader(false).recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        let waits = reader(true);
+        assert!(waits.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        job.run(|x| x.to_vec());
+        assert!(waits.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    }
+
+    /// Dropping one of two jobs for a block doesn't release those waiting for
+    /// the other.
+    #[test]
+    fn a_block_waits_for_every_job_it_has() {
+        let block = Arc::new(SharedBlock::new(0, vec![Complex::new(1.0, 0.5); 8], 2, 6));
+        let (dropped, runs) = (TransformJob::new(block.clone()), TransformJob::new(block.clone()));
+        let (done, got) = sync_channel(1);
+        let waiter = block.clone();
+        std::thread::spawn(move || done.send(waiter.spectrum_or(|_| panic!("a job has it")).to_vec()));
+        drop(dropped);
+        assert!(got.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        runs.run(|x| x.to_vec());
+        assert_eq!(got.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), block.samples);
+    }
+
+    /// A block every full queue turned away isn't transformed, though its
+    /// producer still holds it while handing it out; the next one is.
+    #[test]
+    fn a_rejected_block_is_not_handed_to_a_transform_thread() {
+        let mut blocks = Vec::new();
+        Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 1_500], &mut |b| blocks.push(b));
+        let (taken, rejected) = (blocks.pop().unwrap(), blocks.pop().unwrap());
+        let mut t = Transforms::start(1_000, 1);
+        t.hand_out(rejected.clone(), |_| false);
+        t.hand_out(taken.clone(), |_| true);
+        // One thread takes jobs in order: the first would be done by now.
+        taken.wait_transform();
+        assert!(taken.spectrum.get().is_some());
+        rejected.wait_transform();
+        assert!(rejected.spectrum.get().is_none());
+    }
+
+    /// A block only its job still holds (the sessions that took it have gone)
+    /// isn't transformed; one a session holds is.
+    #[test]
+    fn a_block_nobody_holds_any_more_is_not_transformed() {
+        let mut blocks = Vec::new();
+        Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 1_500], &mut |b| blocks.push(b));
+        let (held, lost) = (blocks.pop().unwrap(), blocks.pop().unwrap());
+        TransformJob::new(held.clone()).run(|x| x.to_vec());
+        assert!(held.spectrum.get().is_some());
+        TransformJob::new(lost).run(|_| panic!("nobody holds this block"));
+    }
+
+    #[test]
+    fn long_blocks_queue_fewer_deep() {
+        assert_eq!(queue_depth(None), QUEUE);
+        assert_eq!(queue_depth(Some((80_000, 20_000))), QUEUE);
+        for n in [320_000, 448_000, 1 << 20] {
+            let d = queue_depth(Some((n, n / 4)));
+            assert!(d >= 4 && d * n <= QUEUE_SAMPLES, "{d} blocks of {n}");
+        }
+    }
+
+    /// The wider the capture, the more a second pass over it costs, so
+    /// sharing has to hold at the rates wideband radios run at.
+    #[test]
+    fn acars_vdl2_and_airband_share_a_64_msps_capture() {
+        let khz = |v: &[u64]| -> Vec<u64> { v.iter().map(|f| f * 1_000).collect() };
+        let members = [
+            m(Mode::AcarsPoa, &khz(&[129_350, 130_025, 131_550, 131_725])),
+            m(Mode::Vdl2, &khz(&[136_650, 136_975])),
+            m(Mode::Airband, &khz(&[118_300, 124_800, 133_425, 134_000])),
+        ];
+        for rate in [40_000_000u32, 61_440_000, 64_000_000] {
+            let fixed = Fixed { rate: Some(rate.into()), center: Some(127_500_000) };
+            let p = plan(&members, &RateCaps::Discrete(vec![rate]), rate.into(), 32, fixed).unwrap();
+            let (n, v) = fastconv_blocks(&members, &p).unwrap_or_else(|| panic!("no shared geometry at {rate} S/s"));
+            let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+            let offs = |k: usize| -> Vec<f64> {
+                p.channels[k].iter().map(|&f| f as f64 - p.center_hz as f64).collect()
+            };
+            xng_mode_acars::AcarsMultiChannelDecoder::new_on_plan(fc.clone(), &offs(0)).unwrap();
+            xng_mode_vdl2::Vdl2MultiChannelDecoder::new_on_plan(fc.clone(), &offs(1)).unwrap();
+            let cfgs = vec![Default::default(); offs(2).len()];
+            xng_mode_airband::AirbandMultiChannelDecoder::new_on_plan(fc, &offs(2), cfgs).unwrap();
+        }
+    }
+
+    /// Aero and STD-C on one L-band radio read one transform too: the block
+    /// size serves both channel rates and every carrier, and each mode's
+    /// multi-channel decoder builds on it.
+    #[test]
+    fn aero_and_stdc_on_one_radio_get_a_shared_block_geometry() {
+        let mhz = |v: &[f64]| -> Vec<u64> { v.iter().map(|f| (f * 1e6).round() as u64).collect() };
+        let aero = mhz(&[1545.020, 1545.075, 1545.110, 1545.320, 1546.0625, 1546.0775]);
+        let stdc = mhz(&[1537.700, 1539.525, 1539.545, 1539.685]);
+        let members = [m(Mode::AeroL, &aero), m(Mode::StdC, &stdc)];
+        let caps = RateCaps::Discrete(vec![2_000_000, 12_000_000]);
+        let fixed = Fixed { rate: Some(12e6), center: Some(1_541_889_000) };
+        let p = plan(&members, &caps, 12e6, 32, fixed).unwrap();
+        let (n, v) = fastconv_blocks(&members, &p).expect("shared geometry");
+        let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+        let offs = |k: usize| -> Vec<f64> {
+            p.channels[k].iter().map(|&f| f as f64 - p.center_hz as f64).collect()
+        };
+        assert_eq!((offs(0).len(), offs(1).len()), (aero.len(), stdc.len()));
+        xng_mode_aero::multi::AeroMultiChannelDecoder::new_on_plan(fc.clone(), &offs(0)).unwrap();
+        xng_mode_stdc::multi::StdcMultiChannelDecoder::new_on_plan(fc, &offs(1)).unwrap();
+
+        // One of them alone gains nothing from sharing.
+        assert_eq!(fastconv_blocks(&members[1..], &p), None);
+    }
+
     /// Lending readers see every sample in order, including one that holds
     /// each borrowed run for a while: the reader thread recycles a chunk
     /// only once no reader holds it, so a slow reader's run is never
@@ -1126,6 +1524,38 @@ mod tests {
             .collect();
         for t in threads {
             assert!(t.join().unwrap().into_iter().eq(0..total));
+        }
+    }
+
+    /// A session that drains on a stop reads on until the stream ends, so a
+    /// stop must end the stream of a lost radio too.
+    #[test]
+    fn a_stop_ends_the_blocks_of_a_lost_radio() {
+        struct Lost;
+        impl IqSource for Lost {
+            fn sample_rate(&self) -> f64 {
+                1e6
+            }
+            fn center_freq_hz(&self) -> u64 {
+                0
+            }
+            fn read(&mut self, _: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+                std::thread::sleep(Duration::from_millis(5));
+                Err(SdrError::Waiting)
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = split(Box::new(Lost), 2, false, "test".into(), Some((1024, 256)));
+        for h in &mut handles {
+            assert!(h.drain_on_stop(stop.clone()));
+            assert!(matches!(h.read_block(), Err(SdrError::Waiting)));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in &mut handles {
+            let start = std::time::Instant::now();
+            while !matches!(h.read_block(), Err(SdrError::EndOfStream)) {
+                assert!(start.elapsed() < Duration::from_secs(20), "the stream never ended");
+            }
         }
     }
 

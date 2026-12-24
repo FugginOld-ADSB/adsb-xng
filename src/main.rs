@@ -336,9 +336,11 @@ struct OutputOpts {
     /// Serve raw NMEA AIVDM over TCP (e.g. 0.0.0.0:10110)
     #[arg(long)]
     nmea_tcp: Option<String>,
-    /// Push raw NMEA AIVDM as UDP datagrams to this target (e.g. host:10110)
-    #[arg(long)]
-    nmea_udp: Option<String>,
+    /// Push raw NMEA AIVDM as UDP datagrams to this target (e.g. host:10110).
+    /// Repeat it, or separate targets with commas, to feed several AIS
+    /// networks at once; each gets every sentence.
+    #[arg(long, value_delimiter = ',', value_parser = outputs::nmea_udp::check_target)]
+    nmea_udp: Vec<String>,
     /// Prefix NMEA output with a tag-block (\s:<station>,c:<unix_ts>*HH\)
     #[arg(long)]
     nmea_tag_blocks: bool,
@@ -548,7 +550,7 @@ impl OutputOpts {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List available SDR devices (native Airspy backends + SoapySDR)
+    /// List available SDR devices (native backends + SoapySDR)
     Devices {
         /// SoapySDR filter args, e.g. "driver=rtlsdr" (native devices
         /// are always listed)
@@ -575,14 +577,18 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr/fobos; add backend=soapy to override).
+        /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
+        /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
-        /// correction), offset=FREQ (a frequency converter in front of the
+        /// correction; native Airspy R2/Mini, HackRF, RTL-SDR and Fobos SDR too; on a Fobos SDR antenna=HF1 or HF2 takes an HF input), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
         /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
         /// Airspy R2/Mini take linearity=N or sensitivity=N (0-21), or
-        /// lna=N,mixer=N,vga=N, which win over --gain
+        /// lna=N,mixer=N,vga=N, which win over --gain. A native LimeSDR
+        /// (driver=lime, --features limesdr) takes antenna=LNAH|LNAL|LNAW,
+        /// bandwidth=FREQ, ppm=N, channel=N and calibrate=0
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)
@@ -1086,7 +1092,7 @@ fn main() -> anyhow::Result<()> {
                         sbs: None,
                         beast: None,
                         nmea_tcp: None,
-                        nmea_udp: None,
+                        nmea_udp: Vec::new(),
                         nmea_tag_blocks: false,
                         gsmtap: None,
                         iridium_satmap: None,
@@ -1335,15 +1341,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn beast_in_flag_needs_a_host_and_a_port() {
-        let parse = |a: &str| Cli::try_parse_from(["xng", "extern", "--format", "acarsdec", "--beast-in", a]);
-        assert!(parse("pi.local:30005").is_ok());
-        assert!(parse("pi.local").is_err());
-    }
-
-    #[test]
     fn packet_capture_commands_feed_drones_to_airframes_on_opt_in() {
         use xng_types::Mode;
+        // An explicit station UUID is used as it is; the router saves none in
+        // the developer's own config (this test binary links the library
+        // built without cfg(test), so its temp-file guard does not apply).
+        std::env::set_var(outputs::station_uuid::ENV, "0f8fad5b-d9cb-469f-a165-70867728950e");
         let fed = |extra: &[&str], mode: Mode| {
             let args = ["xng", "wifi", "--pcap", "-", "--feed-airframes", "--station-id", "XX-TEST"];
             let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
@@ -1355,5 +1358,12 @@ mod tests {
             assert!(fed(&["--airframes-drones"], mode), "{mode:?} not fed");
             assert!(!fed(&[], mode), "{mode:?} fed without --airframes-drones");
         }
+    }
+
+    #[test]
+    fn beast_in_flag_needs_a_host_and_a_port() {
+        let parse = |a: &str| Cli::try_parse_from(["xng", "extern", "--format", "acarsdec", "--beast-in", a]);
+        assert!(parse("pi.local:30005").is_ok());
+        assert!(parse("pi.local").is_err());
     }
 }

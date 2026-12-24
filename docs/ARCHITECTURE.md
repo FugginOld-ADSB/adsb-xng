@@ -57,6 +57,10 @@ Key properties:
   + VDL2 in 136-137 MHz; Aero + STD-C in 1537-1547 MHz). The channelizer
   is mode-agnostic; mode cores subscribe to channel outputs at their
   required rates. This is the central win over one-decoder-per-SDR tools.
+  Multi-channel ACARS, VDL2, Aero, STD-C and airband sessions on one radio
+  also share its wideband work: the capture is cut into overlap-save blocks,
+  each is transformed once (on up to two threads of its own), and every
+  session reads its channels from that spectrum.
 - **Per-mode decode contract.** Each mode is a crate that turns channel
   IQ into raw frames and raw frames into normalized messages. Adding a
   mode is adding a crate; the runtime, outputs, stats, TUI, and feeding
@@ -81,7 +85,8 @@ xng/
 │   ├── xng-types          # normalized message model, ids, time, units
 │   ├── xng-dsp            # channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon,
 │   │                      #   interleavers, scramblers, CRCs, sync/AGC
-│   ├── xng-sdr            # SoapySDR + native Airspy (libairspy/libairspyhf)
+│   ├── xng-sdr            # SoapySDR + native Airspy (libairspy/libairspyhf),
+│   │                      #   HackRF (libhackrf), LimeSDR (LimeSuite), Fobos SDR (libfobos)
 │   │                      #   capture, device enumeration, IQ replay, rate negotiation
 │   ├── xng-acars          # application layer: ARINC 618/620/622, ADS-C, CPDLC, MIAM
 │   └── xng-mode-*         # one decode core per mode (18: acars, vdl2, hfdl,
