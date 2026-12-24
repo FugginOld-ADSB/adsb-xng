@@ -24,7 +24,8 @@ its CPU** — see the
 by a [CI regression gate](bench/) on each pull request.
 
 Releases ship binaries for Linux (x86_64/arm64/armhf, tarball + .deb), macOS
-Apple Silicon, and multi-arch Docker images.
+(Apple Silicon and Intel), Windows (x86_64 and ARM64), and multi-arch Docker
+images.
 
 ```bash
 # Two ACARS channels from one RTL-SDR, fed to Airframes:
@@ -119,16 +120,37 @@ second-class path — they get every xng output and the application layer.
 
 | Device | `--sdr` | Backend | Notes |
 |---|---|---|---|
-| RTL-SDR | `driver=rtlsdr` | SoapySDR | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B |
-| Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
+| RTL-SDR | `driver=rtlsdr` | SoapySDR, or **native** (librtlsdr, `--features rtlsdr`) | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B. The native backend needs no SoapyRTLSDR module: `serial=…` (or `rtl=N`) selects a dongle, `--gain` snaps to the tuner's nearest step (`gain.TUNER=` does the same), `ppm=` takes fractions (whole ppm go to the dongle, the rest to the tuning), `bias=1` powers an LNA, and SoapyRTLSDR's `set.direct_samp=1\|2` (HF direct sampling), `set.offset_tune`, `set.digital_agc` and `set.iq_swap` keep their meaning; `backend=soapy` keeps SoapySDR. Not yet tried on a dongle |
+| Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA, `ppm=` corrects the tuning for the radio's clock error. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
-| SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
+| SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | **native** (SDRplay's API, `--features sdrplay`) or SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true`. The native backend needs no SoapySDRPlay3 module, takes the same device strings, samples at any rate from 62.5 kS/s to 10.66 MS/s, and warns when samples are lost or the ADC overloads; it opens one tuner of an RSPduo (`antenna=Tuner 2 50 ohm` for the second), and `mode=DT`/`MA`/`SL` or `backend=soapy` keep SoapySDR. Not yet tried on a radio (see below) |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
-| Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
+| RX-888 mkII | `driver=rx888` | **native** (pure Rust USB, built in) | HF input, 0-64 MHz, 16-bit: the ADC samples the whole band (64 MS/s by default) and xng does the tuning, so one radio can hold every HF band at once (`-r 32M -c 16M` is 0-32 MHz) or any slice of it. xng uploads its firmware at each power-up. `gain.ATT=0..31.5` (attenuator, dB) and `gain.VGA=-25..34` (amplifier, dB), `bias=1`, `ppm=`, `set.adc_rate=128M` (nothing folds below 64 MHz, at twice the USB and CPU load). Written from the protocol documentation: **not yet tried on a radio**. The VHF tuner input is not supported; `backend=soapy` uses SoapySDDC |
+| LimeSDR-USB, LimeSDR Mini (v1 and 2.0), LimeNET-Micro, LimeSDR-PCIe / QPCIe, and with LimeSuiteNG the LimeSDR XTRX | `driver=lime` | **native** (LimeSuite, `--features limesdr`; or LimeSuiteNG, `--features limesdr-ng`, which adds the XTRX) or SoapySDR (SoapyLMS7) | No AGC: `--gain` is one overall gain, 0–73 dB (50 when none is given), which LimeSuite spreads over the LNA, TIA and PGA. `antenna=LNAH\|LNAL\|LNAW` names the receive port: a LimeSDR-USB has one connector per port and starts on `LNAL`; a Mini switches by frequency by itself. `bandwidth=` sets the analog filter (the sample rate when not given), `ppm=` corrects the clock, `channel=1` takes the second receiver of a LimeSDR-USB, `calibrate=0` skips the calibration at start. Lost samples are counted exactly from the hardware sample counter. **Not yet run on a radio** |
+| bladeRF x40 / x115, bladeRF 2.0 micro | `driver=bladerf` | **native** (libbladeRF, `--features bladerf`) or SoapySDR | `serial=…` selects a unit. Automatic gain without `--gain`; a gain in dB is clamped to the board's range. The analog filter follows the rate unless `bandwidth=` is given; `bias=1` powers an LNA on the 2.0 micro; `ppm=` corrects the tuning. Counts lost samples exactly, from the FPGA's sample counter. Not yet run on a real board |
+| ADALM-Pluto (PlutoSDR) | `driver=plutosdr` | **native** (libiio, `--features pluto`) or SoapySDR | Finds a Pluto on USB by itself; `uri=usb:1.2.5`, `uri=ip:192.168.2.1` or `hostname=…` chooses one (a networked Pluto needs its address). 260.417 kS/s to 61.44 MS/s (USB 2 limits what arrives without loss to a few MS/s); rates below 2.083 MS/s use the FPGA's divide-by-8. Slow-attack AGC without `--gain`; `ppm=` corrects the tuning. Counts the FPGA's overflows. Checked against Analog Devices' emulator, not yet on a real Pluto |
+| USRP (B200/B210 and minis, N2xx, X3xx, E3xx, …) | `driver=uhd` | **native** (UHD, `--features usrp`) or SoapySDR | The rest of the string goes to UHD as device arguments (`type=b200`, `serial=…`, `addr=…`, `master_clock_rate=…`). `antenna=RX2`, `gain.PGA=…`, `bandwidth=`, `set.clock_source=external\|gpsdo`, `set.subdev=A:0`, `ppm=`. AGC without `--gain` on the AD936x radios (B2xx, E3xx), else 60 % of the gain range. A rate the radio cannot do exactly is refused with the nearest one it offers. Counts UHD's overflows. Not yet run on a real USRP |
+| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. **HF:** `antenna=HF1` or `antenna=HF2` takes an HF input (0.1–25 MHz, fixed gain): the ADC samples it directly at 50 MS/s and xng converts it down to a 0.25, 0.4, 0.5, 1, 1.25, 2 or 2.5 MS/s capture anywhere in that range (about half of one desktop core), e.g. `--sdr driver=fobos,antenna=HF1 --mode hfdl`. Written against libfobos 2.4.1 and its sources, **not yet run on a radio**; which connector is HF1 and which HF2 follows the library's I/Q order and is the first thing to check |
+| Anything else | per its Soapy module | SoapySDR | Any other radio with a SoapySDR module |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
-Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
+Mini, HackRF, SDRplay and RTL-SDR backends (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
+
+The RX-888 keeps no firmware of its own: each time it is plugged in, xng
+uploads the firmware it carries (ExtIO_sddc's `SDDC_FX3.img`, under its own
+licences: see `crates/xng-sdr/firmware/`). Another build can be named with
+`set.firmware=PATH` or `XNG_RX888_FIRMWARE`. On Linux the user running xng
+needs access to USB devices `04b4:00f3` (before the upload) and `04b4:00f1`
+(after), for example with a udev rule:
+
+```
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f[13]", MODE="0666"
+```
+
+On Windows the radio needs the WinUSB driver (Zadig) in both states. It must
+be on a USB 3 port. To see how much of one CPU core the sample conversion
+takes on your computer: `cargo run --release -p xng-sdr --features rx888 --example rx888_ddc_bench`.
 
 `--gain` is in dB everywhere, and omitting it selects hardware AGC. The
 native Airspy backends map dB onto the actual hardware controls
@@ -216,7 +238,8 @@ every mode runs real-time on Pi-class hardware via `--demod-effort`.
 ## Installing
 
 Grab a [release](https://github.com/airframesio/xng/releases/latest) —
-tarballs for Linux x86_64/arm64/armhf and macOS Apple Silicon, `.deb`
+tarballs for Linux x86_64/arm64/armhf and macOS Apple Silicon and Intel,
+zips for Windows x86_64 and ARM64, `.deb`
 packages for Debian/Ubuntu/Raspberry Pi OS (which declare the runtime
 libraries), and `SHA256SUMS`. The Linux builds run on Ubuntu 22.04+, Debian
 12+ and Pi OS Bookworm; armhf is for 32-bit Pi OS on a Pi 2 or newer (no
@@ -224,9 +247,9 @@ local speech-to-text there: use `--whisper-url`). The binaries need
 `libsoapysdr` at runtime (plus `libairspy`/`libairspyhf` for native Airspy, `libhackrf` for native HackRF):
 
 ```bash
-sudo apt install ./xng-0.42.3-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
+sudo apt install ./xng-0.45.0-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
 # or
-tar xzf xng-v0.42.3-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.42.3-x86_64-unknown-linux-gnu/xng /usr/local/bin/
+tar xzf xng-v0.45.0-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.45.0-x86_64-unknown-linux-gnu/xng /usr/local/bin/
 ```
 
 On Windows, unzip the `x86_64-pc-windows-msvc` release. To use a radio,
@@ -235,6 +258,17 @@ provides SoapySDR and its RTL-SDR, Airspy, HackRF and SDRplay modules; xng
 finds it on `PATH`, in its default install folder, or under
 `SOAPY_SDR_ROOT`. An RTL-SDR also needs the WinUSB driver (Zadig). Without
 PothosSDR, `xng.exe` still runs and decodes IQ recordings.
+
+On Windows on ARM, the `aarch64-pc-windows-msvc` zip runs natively and
+decodes IQ recordings with nothing else installed. PothosSDR is x64 only, so
+for radios (RTL-SDR, Airspy, HackRF, SDRplay) install an ARM64 build of
+SoapySDR and its modules, or try the x86_64 zip with PothosSDR, which
+Windows 11 runs under its x64 emulation.
+
+Docker builds include native Airspy HF+ support on amd64, arm64 and armv7.
+Use `driver=airspyhf,serial=0123456789ABCDEF` with your own hexadecimal
+serial. Omit the USB label prefix and leave off `backend=soapy`, since
+the image's Soapy modules do not include HF+.
 
 Multi-arch Docker images (amd64/arm64/armv7) are published per tag:
 
@@ -280,14 +314,75 @@ cargo build --release
 cargo test --workspace
 ```
 
-Airspy and HackRF owners can skip the SoapySDR shims: native backends for
-the R2/Mini (libairspy), the HF+ / Discovery (libairspyhf) and the HackRF
-One / Pro (libhackrf) are built in with feature flags:
+Airspy, HackRF and LimeSDR owners can skip the SoapySDR shims: native
+backends for the R2/Mini (libairspy), the HF+ / Discovery (libairspyhf), the
+HackRF One / Pro (libhackrf) and the LimeSDR-USB / Mini (LimeSuite) are built
+in with feature flags:
 
 ```bash
-sudo apt install libairspy-dev libairspyhf-dev libhackrf-dev   # or: brew install airspy airspyhf hackrf
-cargo build --release --features airspy,airspyhf,hackrf
+sudo apt install libairspy-dev libairspyhf-dev libhackrf-dev liblimesuite-dev   # or: brew install airspy airspyhf hackrf limesuite
+cargo build --release --features airspy,airspyhf,hackrf,limesdr
 ```
+
+A LimeSDR XTRX needs the newer LimeSuiteNG, which no distribution packages
+yet: build and install it from https://github.com/myriadrf/LimeSuiteNG, then
+build xng with `--features limesdr-ng` in place of `limesdr`. That links
+LimeSuiteNG's `limesuiteng-legacyapi` library and opens every LimeSDR it
+knows, the older boards included.
+
+SDRplay RSPs have a native backend too, behind `--features sdrplay`. It
+needs nothing extra to build: SDRplay's API is proprietary, so xng loads it
+when an RSP is opened and ships none of it. Install the API from
+[sdrplay.com/api](https://www.sdrplay.com/api/) (its service must be
+running), then `driver=sdrplay` opens the radio without SoapySDR or the
+SoapySDRPlay3 module. `XNG_SDRPLAY_API=/path/to/libsdrplay_api.so.3` names
+the library when it is not in a standard place. This backend has been
+tested against SDRplay's API library and service and against a simulated
+radio, but not yet on an RSP: the release binaries and the Docker image
+still open RSPs through SoapySDR.
+
+An RTL-SDR has a native backend as well (librtlsdr), behind
+`--features rtlsdr`:
+
+```bash
+sudo apt install librtlsdr-dev   # or: brew install librtlsdr
+cargo build --release --features rtlsdr
+```
+
+The release packages are built without it, so there an RTL-SDR keeps using
+SoapySDR.
+
+bladeRF, ADALM-Pluto and USRP have native backends too (libbladeRF, libiio,
+UHD), each behind its own feature:
+
+```bash
+sudo apt install libbladerf-dev libiio-dev libuhd-dev   # or: brew install libbladerf libiio uhd
+cargo build --release --features bladerf,pluto,usrp
+```
+
+A USRP also needs UHD's FPGA images (`uhd_images_downloader`). The release
+packages are built without these three, so there the radios keep using
+SoapySDR; `backend=soapy` forces that in any build.
+
+The RigExpert Fobos SDR has a native backend too (`--features fobos`). No
+distribution packages its library yet, so build
+[libfobos](https://github.com/rigexpert/libfobos) first (it needs cmake and
+libusb-1.0, and installs the udev rule that lets you open the radio without
+root; on macOS follow its README):
+
+```bash
+git clone https://github.com/rigexpert/libfobos && cd libfobos
+git checkout 1e0fab3d   # v2.4.1, the revision xng's CI builds and tests against
+cmake -B build && cmake --build build && sudo cmake --install build
+sudo ldconfig && sudo udevadm control --reload-rules && sudo udevadm trigger   # Linux
+cargo build --release --features fobos    # back in the xng checkout
+xng devices                               # driver=fobos,serial=... (native libfobos)
+```
+
+`cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
+is a first-light check: it prints the unit's hardware and firmware versions,
+the sample rate it measures, the signal level and the mean frequency offset of what it hears
+(`--input hf1 --freq 10M --rate 1M` for an HF input).
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR
@@ -514,6 +609,13 @@ sdr = "driver=airspy"   # the same radio: one 10 MS/s capture
 mode = "vdl2"           # plan channels that fit beside ACARS
 ```
 
+A radio that stops answering (a dongle that drops off USB, say) is closed and
+reopened, every 1 to 30 seconds, until it is back; the other sessions and the
+outputs carry on meanwhile. Name radios by `serial=` so the right one comes
+back. If every radio stays gone for five minutes, the station exits with an
+error, for its service manager to restart. A radio missing at startup is still
+an error at once.
+
 A full example config and a hardened systemd unit live in
 [`contrib/`](contrib/). Sessions can also replay IQ files (`file =`
 instead of `sdr =`) — useful for regression runs over recorded nights.
@@ -537,6 +639,13 @@ Each mode goes to its own Airframes ingest in the format that ingest reads:
 | Aero L-band / C-band | UDP `:5571` / `:5561` | JAERO JDUMP JSON |
 | Iridium | TCP `:5590` | iridium-toolkit ACARS JSON |
 | Radiosonde | UDP `:5573` | radiosonde_auto_rx payload summary JSON (one per frame with a GPS fix) |
+
+Iridium also sends decoded channel metadata when the gateway advertises
+`xng:iridium`. This separate stream uses the same station and carries satellite
+positions, beam and timing information, channel types and reception quality.
+For private traffic it reports frame categories and selected counters only.
+Raw frames, subscriber IDs, pager contents, terminal positions, voice and IP
+payloads stay local. The direct TCP feed remains ACARS-only.
 
 Each block (`[outputs.airframes.acars]`, `.vdl2`, `.hfdl`, `.ais`, `.aero`,
 `.iridium`, `.sonde`) takes `enabled`, `station-id`, `station-uuid`, `host` and `port`. Modes
@@ -804,7 +913,7 @@ Every mode and every command shares the same output options:
 --beast 0.0.0.0:30005                          # Beast binary TCP (Mode S + synthesized UAT/HFDL)
 --beast-in pi.local:30005                      # remote Beast feed, dashboard display only (needs --http)
 --nmea-tcp 0.0.0.0:10110                       # NMEA AIVDM TCP server (AIS)
---nmea-udp host:10110                          # NMEA AIVDM UDP push (AIS)
+--nmea-udp host:10110                          # NMEA AIVDM UDP push (AIS); repeat or comma separate to feed several networks
 --nmea-tag-blocks                              # prefix NMEA with \s:<station>,c:<ts>*HH\
 --mqtt mqtt://user:pass@broker:1883            # MQTT (JSON to <prefix>/<mode>)
 --mqtt-topic xng                               # MQTT topic prefix
@@ -881,6 +990,10 @@ such as a device that will not open exits with 1.
 
 The `--sdr` keys `antenna`, `ppm`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.
+`ppm` also works on the native Airspy R2 / Mini, HackRF, LimeSDR, bladeRF,
+Pluto, USRP and Fobos SDR backends (and `antenna` on the LimeSDR and USRP ones). There it
+is the radio's clock error: carriers that read N ppm high need `ppm=-N`.
+The Airspy HF+ has no `ppm` support on either backend.
 
 `offset` works on every radio, native Airspy and Airspy HF+ included: it is a
 frequency converter in front of the radio, and xng tunes the radio to the
@@ -955,7 +1068,7 @@ ACARS from any carrier flows through one application layer
 |---|---|
 | `xng-types` | Normalized message model shared by everything |
 | `xng-dsp` | Channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon, CRCs, scramblers |
-| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf) and HackRF (libhackrf), and IQ-file sample sources |
+| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), HackRF (libhackrf), LimeSDR (LimeSuite), RX-888 (USB), SDRplay (SDRplay's API), bladeRF (libbladeRF), Pluto (libiio), USRP (UHD) and Fobos SDR (libfobos), and IQ-file sample sources |
 | `xng-acars` | ACARS application layer (ARINC 622, ADS-C, CPDLC, media advisory) |
 | `xng-mode-*` | One decode core per mode, each with a spec-faithful modulator for loopback tests, vendored validation fixtures, and a `PROVENANCE.md` |
 

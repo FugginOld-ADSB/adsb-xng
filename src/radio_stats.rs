@@ -215,6 +215,9 @@ impl IqSource for Tap {
                 }
             }
             Err(SdrError::EndOfStream) => {}
+            // The time a lost radio is away is an outage, not lost samples:
+            // count afresh once it is back.
+            Err(SdrError::Waiting) => self.second = None,
             Err(e) => self.stats.record_error(&e.to_string()),
         }
         res
@@ -375,6 +378,9 @@ impl ModeLoad {
     }
 }
 
+/// Counts a session's time between reads as busy. Waiting for a shared block's
+/// transform happens inside the read, so it isn't counted, and neither is the
+/// transform threads' own time.
 struct Meter {
     source: Box<dyn IqSource>,
     load: Arc<ModeLoad>,
@@ -406,6 +412,12 @@ impl IqSource for Meter {
     }
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.source.block_plan()
+    }
+    fn use_spectrum(&mut self) {
+        self.source.use_spectrum();
+    }
+    fn drain_on_stop(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.source.drain_on_stop(stop)
     }
     fn read_block(&mut self) -> Result<std::sync::Arc<xng_sdr::SharedBlock>, SdrError> {
         if let Some(t) = self.returned_at.take() {

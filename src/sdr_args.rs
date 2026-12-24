@@ -1,9 +1,10 @@
 //! `--sdr` argument parsing: SoapySDR-style comma-separated `key=value` pairs.
 //!
 //! The same string serves both backends. `driver=airspy` / `driver=airspyhf`
-//! route to the native libairspy/libairspyhf backends when compiled in (and
-//! fall through to SoapySDR otherwise); `backend=soapy` forces SoapySDR even
-//! when a native backend exists.
+//! / `driver=hackrf` / `driver=fobos` route to the native libairspy /
+//! libairspyhf / libhackrf / libfobos backends when compiled in (and fall
+//! through to SoapySDR otherwise); `backend=soapy` forces SoapySDR even when
+//! a native backend exists.
 
 pub struct SdrArgs {
     pub driver: Option<String>,
@@ -21,10 +22,12 @@ pub struct SdrArgs {
     pub airspy_gain: AirspyGainArg,
     /// `backend=soapy` — skip native routing.
     pub force_soapy: bool,
-    /// `antenna=NAME`: RX antenna port (SoapySDR).
+    /// `antenna=NAME`: RX antenna port (SoapySDR, and the native LimeSDR
+    /// backend: `LNAH`, `LNAL` or `LNAW`).
     pub antenna: Option<String>,
-    /// `ppm=N`: frequency correction in ppm (SoapySDR, and the native HackRF
-    /// backend, which corrects the tuning and the sample rate).
+    /// `ppm=N`: frequency correction in ppm (SoapySDR, the native HackRF,
+    /// RTL-SDR and LimeSDR backends, which correct the tuning and the sample rate, and the native
+    /// Airspy R2/Mini and Fobos SDR backends, which correct the tuning).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter
     /// (e.g. `offset=120M` for a SpyVerter, `offset=125M` for a Ham It Up;
@@ -32,6 +35,13 @@ pub struct SdrArgs {
     /// `downconverter=1998M` say the same with the sign implied. All
     /// backends, native Airspy included.
     pub offset_hz: i64,
+    /// `channel=N`: which receiver of a radio with several (the native
+    /// LimeSDR backend: 0 or 1 on a LimeSDR-USB). SoapySDR devices take
+    /// the key as their own argument.
+    pub channel: Option<usize>,
+    /// `calibrate=0` / `calibrate=1`: skip or run the radio's own
+    /// calibration at start (the native LimeSDR backend; on by default).
+    pub calibrate: Option<bool>,
     /// `gain.NAME=dB`: a named gain stage (e.g. `gain.IFGR=40`). SoapySDR.
     pub gain_elements: Vec<(String, f64)>,
     /// `set.KEY=VALUE`: a driver setting (e.g. `set.rfnotch_ctrl=true`). SoapySDR.
@@ -54,6 +64,8 @@ impl SdrArgs {
             antenna: None,
             ppm: None,
             offset_hz: 0,
+            channel: None,
+            calibrate: None,
             gain_elements: Vec::new(),
             settings: Vec::new(),
             errors: Vec::new(),
@@ -90,6 +102,19 @@ impl SdrArgs {
                             _ => out.airspy_gain.vga = Some(n),
                         },
                         Err(_) => out.errors.push(format!("{k}={v}: not a gain step (a whole number)")),
+                    }
+                    continue; // xng-only key; never forward
+                }
+                "channel" => match v.parse::<usize>() {
+                    // Not stripped: a SoapySDR device may read it too.
+                    Ok(n) => out.channel = Some(n),
+                    Err(_) => out.errors.push(format!("channel={v}: not a channel number")),
+                },
+                "calibrate" => {
+                    match v.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" | "" => out.calibrate = Some(true),
+                        "0" | "false" | "no" | "off" => out.calibrate = Some(false),
+                        _ => out.errors.push(format!("calibrate={v}: expected 1 or 0")),
                     }
                     continue; // xng-only key; never forward
                 }
@@ -192,7 +217,6 @@ impl SdrArgs {
     pub fn has_soapy_setup(&self) -> bool {
         self.antenna.is_some()
             || self.bandwidth_hz.is_some()
-            || self.ppm.is_some()
             || !self.gain_elements.is_empty()
             || !self.settings.is_empty()
     }
@@ -210,6 +234,16 @@ pub fn parse_airspy_serial(s: &str) -> anyhow::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_and_calibrate_are_read() {
+        let a = SdrArgs::parse("driver=lime,channel=1,calibrate=0,antenna=LNAW");
+        assert_eq!((a.channel, a.calibrate, a.antenna.as_deref()), (Some(1), Some(false), Some("LNAW")));
+        assert_eq!(a.soapy, "driver=lime,channel=1", "calibrate is xng's own key");
+        let a = SdrArgs::parse("driver=lime");
+        assert_eq!((a.channel, a.calibrate), (None, None));
+        assert_eq!(SdrArgs::parse("driver=lime,channel=b,calibrate=maybe").errors.len(), 2);
+    }
 
     #[test]
     fn parses_driver_serial_and_bias() {
@@ -286,6 +320,7 @@ mod tests {
         assert!(a.errors.is_empty());
         assert!(a.has_soapy_setup());
         assert_eq!(a.soapy, "driver=sdrplay,serial=12");
+        assert!(!SdrArgs::parse("driver=airspy,ppm=-0.34").has_soapy_setup(), "the native Airspy R2/Mini and HackRF backends read ppm");
         assert_eq!(SdrArgs::parse("offset=-125000k").offset_hz, -125_000_000);
         assert!(!SdrArgs::parse("driver=rtlsdr").has_soapy_setup());
     }

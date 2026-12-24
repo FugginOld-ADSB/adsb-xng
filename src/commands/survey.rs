@@ -557,7 +557,7 @@ fn dwell(
             sbs: None,
             beast: None,
             nmea_tcp: None,
-            nmea_udp: None,
+            nmea_udp: Vec::new(),
             nmea_tag_blocks: false,
             gsmtap: None,
             iridium_satmap: None,
@@ -573,7 +573,7 @@ fn dwell(
             airband: Default::default(),
         },
     };
-    let decoders = runtime::build_decoders(rate, center, &cfg)?;
+    let decoders = runtime::build_decoders(rate, center, &cfg, None)?;
     let live = runtime::LiveState::new();
     let stop = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(secs);

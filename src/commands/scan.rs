@@ -802,7 +802,7 @@ pub(crate) fn scan_group(
             sbs: None,
             beast: None,
             nmea_tcp: None,
-            nmea_udp: None,
+            nmea_udp: Vec::new(),
             nmea_tag_blocks: false,
             gsmtap: None,
             iridium_satmap: None,
@@ -818,7 +818,7 @@ pub(crate) fn scan_group(
             airband: Default::default(),
         },
     };
-    let decoders = runtime::build_decoders(rate, center, &cfg)?;
+    let decoders = runtime::build_decoders(rate, center, &cfg, None)?;
     let bus = MessageBus::new();
     let mut rx = bus.subscribe(); // counted via stats; drained for systables after the dwell
     let live = runtime::LiveState::new();

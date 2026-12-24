@@ -111,7 +111,7 @@ impl Engine {
                 if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
             let label = if multi { format!("[{}] ", cfg.mode) } else { String::new() };
             runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, &label)?;
-            let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg).map_err(|e| {
+            let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg, source.block_plan()).map_err(|e| {
                 if multi { anyhow::anyhow!("[{}] {e}", cfg.mode) } else { e }
             })?;
             tracing::info!(
@@ -338,7 +338,7 @@ mod tests {
             sbs: None,
             beast: None,
             nmea_tcp: None,
-            nmea_udp: None,
+            nmea_udp: Vec::new(),
             nmea_tag_blocks: false,
             gsmtap: None,
             iridium_satmap: None,
