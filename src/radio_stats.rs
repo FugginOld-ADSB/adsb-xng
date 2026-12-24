@@ -215,6 +215,9 @@ impl IqSource for Tap {
                 }
             }
             Err(SdrError::EndOfStream) => {}
+            // The time a lost radio is away is an outage, not lost samples:
+            // count afresh once it is back.
+            Err(SdrError::Waiting) => self.second = None,
             Err(e) => self.stats.record_error(&e.to_string()),
         }
         res

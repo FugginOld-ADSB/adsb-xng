@@ -514,6 +514,13 @@ sdr = "driver=airspy"   # the same radio: one 10 MS/s capture
 mode = "vdl2"           # plan channels that fit beside ACARS
 ```
 
+A radio that stops answering (a dongle that drops off USB, say) is closed and
+reopened, every 1 to 30 seconds, until it is back; the other sessions and the
+outputs carry on meanwhile. Name radios by `serial=` so the right one comes
+back. If every radio stays gone for five minutes, the station exits with an
+error, for its service manager to restart. A radio missing at startup is still
+an error at once.
+
 A full example config and a hardened systemd unit live in
 [`contrib/`](contrib/). Sessions can also replay IQ files (`file =`
 instead of `sdr =`) — useful for regression runs over recorded nights.

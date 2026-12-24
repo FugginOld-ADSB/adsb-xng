@@ -470,6 +470,7 @@ pub fn build(
     console: crate::outputs::console::ConsoleFormat,
 ) -> anyhow::Result<Vec<(Box<dyn xng_sdr::IqSource>, crate::runtime::SessionConfig)>> {
     use crate::sdr_open::{open_sdr, open_sdr_for};
+    use crate::sdr_reopen::{Radios, Reopening};
     use crate::tuning::{parse_receiver_pos, parse_tune, resolve_tune_auto};
     use xng_sdr::{FileIqSource, IqFormat};
 
@@ -651,6 +652,8 @@ pub fn build(
         });
     }
 
+    // A radio that drops off USB is reopened while the others carry on.
+    let radios = std::sync::Arc::<Radios>::default();
     for (i, sess) in st.sessions.iter().enumerate() {
         if shared_group(i).is_some() {
             continue;
@@ -672,6 +675,14 @@ pub fn build(
             match (&sess.sdr, &sess.file) {
                 (Some(sdr), None) => {
                     let (src, backend) = open_sdr_for(sdr, rate, center_hz, sess.gain, Some(mode))?;
+                    let (sel, gain) = (sdr.clone(), sess.gain);
+                    let src = Box::new(Reopening::new(
+                        src,
+                        sdr,
+                        &radios,
+                        Default::default(),
+                        Box::new(move |hz| Ok(open_sdr_for(&sel, rate, hz, gain, Some(mode))?.0)),
+                    ));
                     let (src, radio) = crate::radio_stats::tap(src, sdr, backend);
                     let src = crate::radio_stats::meter(src, &radio, mode.as_str());
                     let info = xng_types::SdrInfo {
@@ -780,7 +791,13 @@ pub fn build(
                 )?),
                 "file",
             ),
-            _ => open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?,
+            _ => {
+                let rate = shared.sample_rate;
+                let (src, backend) = open_sdr(&sdr, rate, shared.center_hz, gain)?;
+                let sel = sdr.clone();
+                let open = Box::new(move |hz| Ok(open_sdr(&sel, rate, hz, gain)?.0));
+                (Box::new(Reopening::new(src, &sdr, &radios, Default::default(), open)), backend)
+            }
         };
         let (src, radio) = crate::radio_stats::tap(src, &sdr, backend);
         let handles =

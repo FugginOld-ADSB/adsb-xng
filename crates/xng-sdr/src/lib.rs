@@ -33,6 +33,10 @@ pub enum SdrError {
     Io(#[from] std::io::Error),
     #[error("end of stream")]
     EndOfStream,
+    /// No samples yet, but the source is still trying (a lost radio being
+    /// reopened). Read again; it does not count as a failure.
+    #[error("waiting for the radio to come back")]
+    Waiting,
     #[error("device error: {0}")]
     Device(String),
     #[error("invalid configuration: {0}")]

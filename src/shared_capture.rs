@@ -8,8 +8,10 @@
 //! radio); [`split`] fans one source out to the sessions.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use num_complex::Complex;
 use xng_sdr::{IqSource, SdrError, SharedBlock};
@@ -399,9 +401,29 @@ struct Handle {
     blocks: Option<(usize, usize)>,
     /// Set when the reader stopped on an error (otherwise end of stream).
     failure: Arc<Mutex<Option<String>>>,
+    /// Set while the radio is lost and being reopened.
+    waiting: Arc<AtomicBool>,
 }
 
+/// How often a session waiting for a chunk checks whether the radio is lost.
+const WAIT_CHECK: Duration = Duration::from_millis(250);
+
 impl Handle {
+    /// The next chunk. While the radio is lost this returns
+    /// [`SdrError::Waiting`] now and then, so the session can see a stop.
+    fn recv(&self) -> Result<Chunk, SdrError> {
+        loop {
+            match self.rx.recv_timeout(WAIT_CHECK) {
+                Ok(c) => return Ok(c),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.ended()),
+                Err(RecvTimeoutError::Timeout) if self.waiting.load(Ordering::Relaxed) => {
+                    return Err(SdrError::Waiting)
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     fn ended(&self) -> SdrError {
         match self.failure.lock().unwrap().clone() {
             Some(e) => SdrError::Device(e),
@@ -416,10 +438,7 @@ impl Handle {
             self.pending = None;
         }
         if self.pending.is_none() {
-            match self.rx.recv() {
-                Ok(c) => self.pending = Some((c, 0)),
-                Err(_) => return Err(self.ended()),
-            }
+            self.pending = Some((self.recv()?, 0));
         }
         Ok(())
     }
@@ -460,10 +479,9 @@ impl IqSource for Handle {
         self.blocks
     }
     fn read_block(&mut self) -> Result<Arc<SharedBlock>, SdrError> {
-        match self.rx.recv() {
-            Ok(Chunk::Block(b)) => Ok(b),
-            Ok(Chunk::Iq(_)) => Err(SdrError::Config("this shared capture hands out plain chunks".into())),
-            Err(_) => Err(self.ended()),
+        match self.recv()? {
+            Chunk::Block(b) => Ok(b),
+            Chunk::Iq(_) => Err(SdrError::Config("this shared capture hands out plain chunks".into())),
         }
     }
 }
@@ -541,6 +559,7 @@ pub fn split(
     let rate = source.sample_rate();
     let center = source.center_freq_hz();
     let failure = Arc::new(Mutex::new(None));
+    let waiting = Arc::new(AtomicBool::new(false));
     let mut txs: Vec<Option<SyncSender<Chunk>>> = Vec::with_capacity(n);
     let mut out: Vec<Box<dyn IqSource>> = Vec::with_capacity(n);
     for _ in 0..n {
@@ -553,6 +572,7 @@ pub fn split(
             center,
             blocks,
             failure: failure.clone(),
+            waiting: waiting.clone(),
         }));
     }
     std::thread::Builder::new()
@@ -607,7 +627,19 @@ pub fn split(
                     }
                 });
                 buf.resize(CHUNK, Complex::new(0.0, 0.0));
-                let got = match source.read(&mut buf) {
+                let read = source.read(&mut buf);
+                waiting.store(matches!(read, Err(SdrError::Waiting)), Ordering::Relaxed);
+                let got = match read {
+                    Err(SdrError::Waiting) => {
+                        errors = 0;
+                        // Nothing is sent meanwhile, so this is how a lost
+                        // radio's reader notices that every session is gone.
+                        if Arc::strong_count(&waiting) == 1 {
+                            break;
+                        }
+                        spare = Some(buf);
+                        continue;
+                    }
                     Ok(0) => {
                         spare = Some(buf);
                         continue;
@@ -1094,6 +1126,60 @@ mod tests {
             .collect();
         for t in threads {
             assert!(t.join().unwrap().into_iter().eq(0..total));
+        }
+    }
+
+    /// Sessions sharing a lost radio keep getting control back (so a stop
+    /// is seen) and carry on when it returns, with chunks or blocks.
+    #[test]
+    fn a_lost_shared_radio_waits_and_resumes() {
+        struct Flaky(Arc<AtomicBool>, Arc<AtomicBool>);
+        impl IqSource for Flaky {
+            fn sample_rate(&self) -> f64 {
+                1e6
+            }
+            fn center_freq_hz(&self) -> u64 {
+                0
+            }
+            fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+                std::thread::sleep(Duration::from_millis(5));
+                if self.0.load(Ordering::Relaxed) {
+                    return Err(SdrError::Waiting);
+                }
+                Ok(buf.len())
+            }
+        }
+        impl Drop for Flaky {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::Relaxed);
+            }
+        }
+        for blocks in [None, Some((1024, 256))] {
+            let (lost, closed) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+            let src = Box::new(Flaky(lost.clone(), closed.clone()));
+            let mut handles = split(src, 2, false, "test".into(), blocks);
+            let read = |h: &mut Box<dyn IqSource>| match blocks {
+                Some(_) => h.read_block().map(|b| b.real),
+                None => h.read_borrowed().map(|s| s.len()),
+            };
+            for h in &mut handles {
+                for _ in 0..3 {
+                    assert!(matches!(read(h), Err(SdrError::Waiting)));
+                }
+            }
+            lost.store(false, Ordering::Relaxed);
+            for h in &mut handles {
+                let n = (0..40).find_map(|_| read(h).ok()).expect("samples after the radio is back");
+                assert!(n > 0);
+            }
+            // With every session gone, a lost radio's reader ends too.
+            lost.store(true, Ordering::Relaxed);
+            drop(handles);
+            let start = std::time::Instant::now();
+            while !closed.load(Ordering::Relaxed) {
+                assert!(start.elapsed() < Duration::from_secs(20), "the reader never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }

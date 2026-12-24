@@ -2292,6 +2292,11 @@ pub(crate) fn decode_loop(
                 iq
             }
             Err(SdrError::EndOfStream) => break,
+            // A lost radio is being reopened: stay, and check for a stop.
+            Err(SdrError::Waiting) => {
+                consecutive_errors = 0;
+                continue;
+            }
             Err(e) => {
                 // Transient device hiccups (overflows, timeouts) are routine
                 // on live streams; only give up if they persist.
@@ -3310,9 +3315,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_station_session_fails_the_station() {
-        let cfg = || SessionConfig {
+    fn station_cfg() -> SessionConfig {
+        SessionConfig {
             mode: Mode::Adsb,
             center_hz: 1_090_000_000,
             channels_hz: vec![1_090_000_000],
@@ -3350,7 +3354,11 @@ mod tests {
             max_ppm: None,
             sonde: Default::default(),
             fpv: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_failed_station_session_fails_the_station() {
         let healthy = MemSource {
             iq: vec![Complex::default(); 240_000],
             pos: 0,
@@ -3358,7 +3366,7 @@ mod tests {
             center: 1_090_000_000,
         };
         let sessions: Vec<(Box<dyn IqSource>, SessionConfig)> =
-            vec![(Box::new(DeadSource), cfg()), (Box::new(healthy), cfg())];
+            vec![(Box::new(DeadSource), station_cfg()), (Box::new(healthy), station_cfg())];
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(run_station(sessions)));
         let result = rx
@@ -3366,6 +3374,35 @@ mod tests {
             .unwrap_or_else(|_| panic!("station never returned"));
         let err = result.expect_err("station reported success");
         assert!(err.to_string().contains("unplugged"), "{err}");
+    }
+
+    /// Both radios drop. One comes back, and drops again for good: the
+    /// station outlives the first loss and fails once no radio is left.
+    #[test]
+    fn a_station_outlives_a_lost_radio_and_fails_when_all_are_gone() {
+        use crate::sdr_reopen::{tests as fakes, Opener, Radios, Reopening};
+        use std::sync::atomic::AtomicU32;
+        use std::time::Duration;
+        let radios = Arc::<Radios>::default();
+        let timing = fakes::quick(Duration::from_millis(500));
+        let back = Arc::new(AtomicU32::new(0));
+        let n = back.clone();
+        let returns: Opener = Box::new(move |_| {
+            anyhow::ensure!(n.fetch_add(1, Ordering::Relaxed) == 0, "no device");
+            Ok(fakes::fake(5))
+        });
+        let gone: Opener = Box::new(|_| anyhow::bail!("no device"));
+        let mut sessions: Vec<(Box<dyn IqSource>, SessionConfig)> = Vec::new();
+        for open in [returns, gone] {
+            let src = Reopening::new(fakes::fake(3), "test", &radios, timing, open);
+            sessions.push((Box::new(src), station_cfg()));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run_station(sessions)));
+        let result = rx.recv_timeout(Duration::from_secs(60)).expect("station never returned");
+        let err = result.expect_err("station reported success");
+        assert!(err.to_string().contains("every radio"), "{err}");
+        assert!(back.load(Ordering::Relaxed) > 1, "reopened, then tried again after the second loss");
     }
 
     /// A simulated 20 MS/s radio over a 5.8 GHz scene: every read renders
